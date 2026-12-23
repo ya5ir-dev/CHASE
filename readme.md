@@ -46,6 +46,16 @@ To use Google's Gemini instead, add `"ai_provider": "gemini"` and your `gemini_a
 
 In a busy room, switch on **Only answer to its name** under **Controls**. CHASE then ignores anything that does not include its name, except a follow-up straight after its reply.
 
+## Modes
+
+CHASE has three characters. Each one changes the colour, the centrepiece, the voice and the manner of speaking, in the large window and the orb alike. The name stays CHASE.
+
+- **Jarvis:** blue, an arc reactor, calm and courteous.
+- **Friday:** amber, three rings in orbit, warm and informal.
+- **Ultron:** red, a crystal cage, cold and theatrical.
+
+Say "switch to Ultron mode", press its button at the bottom of the large window, or right-click the orb. To keep a mode but change its colour or voice, use **Settings → Personalise**; choosing a mode again sets both back.
+
 ## The orb
 
 CHASE starts as a small orb in the corner of the screen and sleeps until you say **"Hey Chase"** (or "Hey" and the name you gave it). You can go straight on: "Hey Chase, open Notepad". After an answer it listens for 10 more seconds, so a follow-up needs no name, and then it goes back to sleep.
@@ -71,6 +81,7 @@ While it sleeps, sound is checked for the name on this computer and then thrown 
 | `main.py` | The live session: audio, tools, reconnecting |
 | `orb.py` | The floating orb |
 | `ui.py` | The large window |
+| `cockpit.py` | How it is drawn: the frame, the panels and the three centrepieces |
 | `actions/` | Built-in skills, one file each |
 | `plugins/` | Your own skills |
 | `core/` | The local AI (`local_ai.py`), undo, confirmations, avatar, wake word, interruptions |
@@ -94,5 +105,7 @@ Git ignores all of these. Your voice, screen and conversations stay on this comp
 Original project: **Mark LV** by FatihMakes ([GitHub](https://github.com/FatihMakes/Mark-LV), [YouTube](https://www.youtube.com/@FatihMakes)). CHASE renames it, runs the AI locally, adds the features above, and changes its file handling, memory storage, network access and confirmations.
 
 Licensed under [Creative Commons BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): personal and non-commercial use only, with credit. See `LICENSE`.
+
+The layout of the large window is inspired by [ITACHI](https://github.com/techgptoffical/ITACHI) (MIT licence). The drawings are new; no code or artwork was copied.
 
 `core/face_model.obj` is the [MediaPipe](https://github.com/google-ai-edge/mediapipe) canonical face model, Apache License 2.0.

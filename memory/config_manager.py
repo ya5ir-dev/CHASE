@@ -99,7 +99,7 @@ def save_assistant_config(assistant_name: str, user_name: str) -> None:
 # ── Assistant voice ──────────────────────────────────────────────────────────
 # Gemini Live prebuilt voices. Names are proper nouns — identical in every
 # language, so this list is safe to show verbatim in any locale.
-AVAILABLE_VOICES = ["Charon", "Puck", "Kore", "Fenrir", "Aoede"]
+AVAILABLE_VOICES = ["Charon", "Puck", "Kore", "Fenrir", "Aoede", "Leda", "Algenib"]
 DEFAULT_VOICE    = "Charon"
 
 
@@ -149,6 +149,22 @@ def get_push_to_talk_enabled() -> bool:
 
 def save_push_to_talk_enabled(enabled: bool) -> None:
     _save_flag("push_to_talk_enabled", enabled)
+
+
+def get_mode() -> str:
+    """jarvis, friday or ultron. Until one is chosen, whichever is nearest to the
+    colour the user already had."""
+    import colorsys
+    from core.modes import DEFAULT, MODES
+    cfg = load_api_keys()
+    if cfg.get("mode") in MODES:
+        return cfg["mode"]
+    hue = lambda c: colorsys.rgb_to_hsv(*(int(c[i:i + 2], 16) for i in (1, 3, 5)))[0]
+    try:
+        own = hue(cfg["ui_color"])
+        return min(MODES, key=lambda m: abs((hue(MODES[m]["colour"]) - own + 0.5) % 1 - 0.5))
+    except (KeyError, TypeError, ValueError, IndexError):
+        return DEFAULT
 
 
 HUD_STYLES = ("face", "core")

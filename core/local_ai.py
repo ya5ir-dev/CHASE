@@ -50,7 +50,7 @@ _VOICE_URL = ("https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
               "model-files-v1.0/")
 # The voice picker's names, and the Kokoro voice behind each.
 _VOICES = {"Charon": "bm_george", "Puck": "am_puck", "Kore": "af_kore",
-           "Fenrir": "am_fenrir", "Aoede": "af_aoede"}
+           "Fenrir": "am_fenrir", "Aoede": "af_aoede", "Leda": "bf_emma", "Algenib": "bm_lewis"}
 
 
 def enabled() -> bool:
@@ -393,8 +393,17 @@ _INSTANT = {phrase: action for action, phrases in {
 }.items() for phrase in phrases.split("|")}
 
 
+_MODE = re.compile(r"(?:(?:switch|change|go|turn)(?: back)? (?:to |into |on )?|activate |enable )?"
+                   r"(jarvis|friday|ultron)(?: mode)?(?: on)?")
+
+
 def instant_command(text: str, name: str = "") -> dict | None:
     """The tool call for a plain command like "volume up", without the model."""
+    said = re.sub(rf"^(?:(?:hey|ok|okay|please|chase|{re.escape(name.lower() or 'chase')}) )+| please$", "",
+                  " ".join(re.findall(r"[a-z]+", text.lower())))
+    mode = _MODE.fullmatch(said)
+    if mode and " " in said:                  # the name alone is somebody being called
+        return {"function": {"name": "mode", "arguments": {"mode": mode[1]}}}
     words = re.findall(r"[a-z]+", text.lower())
     extra = {"hey", "ok", "okay", "please", "chase", "jarvis", name.lower()}
     action = _INSTANT.get(" ".join(w for w in words if w not in extra))
@@ -430,6 +439,13 @@ class LocalSession:
         # A session that ended mid-tool leaves a question nothing will ever answer.
         while self._history and self._history[-1].get("tool_calls"):
             self._history.pop()
+        self.configure(config)
+        self._cancel  = threading.Event()
+        self._working = False
+        self._tasks: list = []
+
+    def configure(self, config: dict) -> None:
+        """Also while it runs: a new voice or manner starts with the next sentence."""
         self._system  = {"role": "system", "content": config["system"]}
         self._tools   = to_tools(config["tools"])
         self._voice   = config["voice"]
@@ -438,9 +454,6 @@ class LocalSession:
         self._for_me  = config.get("for_me", lambda heard: heard)
         self._status  = config.get("status", lambda: "")
         self._interrupt = config.get("interrupt", lambda: None)
-        self._cancel  = threading.Event()
-        self._working = False
-        self._tasks: list = []
 
     async def __aenter__(self):
         self._loop = asyncio.get_running_loop()

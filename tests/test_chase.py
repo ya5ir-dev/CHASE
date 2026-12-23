@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT))
 
 from actions import (code_helper, computer_settings, desktop, file_controller, game_updater,
                      notes, open_app, reminder)
-from core import confirm, gemini, local_ai, undo
+from core import confirm, gemini, local_ai, modes, undo
 from memory import config_manager, memory_manager, store
 
 
@@ -528,7 +528,12 @@ class Talking(unittest.TestCase):
             args = local_ai.instant_command(text)["function"]["arguments"]
             self.assertEqual(args, {"action": action})
             self.assertIn(action, computer_settings.ACTION_MAP)
-        for text in ("turn it up to fifty", "do not lock my computer", "what is the next song", ""):
+        for text, mode in (("Switch to Ultron mode.", "ultron"), ("Hey Chase, Friday mode please", "friday"),
+                           ("go back to Jarvis", "jarvis"), ("activate jarvis mode", "jarvis")):
+            self.assertEqual(local_ai.instant_command(text, "CHASE")["function"],
+                             {"name": "mode", "arguments": {"mode": mode}})
+        for text in ("Jarvis", "Hey Jarvis", "friday", "remind me on Friday", "is Friday mode on",
+                     "turn it up to fifty", "do not lock my computer", "what is the next song", ""):
             self.assertFalse(local_ai.instant_command(text))
 
 
@@ -721,14 +726,12 @@ class Window(unittest.TestCase):
 
     def test_dial_draws_in_every_state_and_size(self):
         hud = self.ui.HudCanvas("", "CHASE")
-        hud.set_gauge("Memory", 7.0, "700%")
-        self.assertEqual(hud._gauges["Memory"][1], 1.0)
         hud.set_notes([("Network", "1 KB/s")])
         hud.set_words("you", "hi")
         hud.set_words("ai", "a long answer " * 40)
         for size in ((300, 300), (820, 420), (1500, 950)):
             hud.resize(*size)
-            for style in ("core", "face"):
+            for style, hud.mode in (("core", "jarvis"), ("core", "friday"), ("core", "ultron"), ("face", "ultron")):
                 hud.hud_style = style
                 for hud.state in ("LISTENING", "THINKING", "SPEAKING", "SOMETHING NEW"):
                     for hud.muted in (False, True):
@@ -737,6 +740,46 @@ class Window(unittest.TestCase):
         hud.set_words("you", "next")
         self.assertEqual(hud._words["ai"], "")
         hud._tmr.stop()
+
+    def test_a_mode_changes_everything_at_once(self):
+        old = self.ui.current_palette()
+        settings = {"ai_provider": "local", "os_system": "windows", "ui_color": "#ff000b"}
+        with mock.patch.object(config_manager, "load_api_keys", side_effect=lambda: dict(settings)), \
+             mock.patch.object(self.ui, "_read_full_config", side_effect=lambda: dict(settings)), \
+             mock.patch.object(config_manager, "_patch_config", side_effect=lambda **kw: settings.update(kw)):
+            self.assertEqual(config_manager.get_mode(), "ultron")       # nothing chosen yet: the nearest colour
+            win = self.ui.MainWindow("")
+            win.on_voice_change = mock.Mock()
+            for name, mode in modes.MODES.items():
+                win._mode_btns[name].click()
+                self.assertEqual((settings["mode"], settings["voice_name"], settings["ui_color"], win.hud.mode),
+                                 (name, mode["voice"], mode["colour"], name))
+                self.assertIn(mode["voice"], config_manager.AVAILABLE_VOICES)
+                self.assertIn(mode["voice"], local_ai._VOICES)
+                self.assertEqual([m for m, b in win._mode_btns.items() if b.lit], [name])
+                for size in ((820, 580), (1280, 800)):
+                    win.resize(*size)
+                    self.assertFalse(win.grab().isNull())
+            self.assertEqual(win.on_voice_change.call_count, 3)
+        for timer in win.findChildren(self.ui.QTimer):
+            timer.stop()
+        now = self.ui.current_palette()
+        for key, colour in old.items():
+            setattr(self.ui.C, key, colour)
+        self.ui.retheme_all_widgets(now, old)
+
+    def test_what_was_said_follows_the_colour(self):
+        log = self.ui.LogWidget()
+        for text, colour in (("CHASE", "#ff0000"), (" hello", "#ffffff"), ("CHASE", "#ff0000")):
+            fmt = self.ui.QTextCharFormat()
+            fmt.setForeground(self.ui.QColor(colour))
+            log.textCursor().insertText(text, fmt)
+        log.recolour({"#ff0000": "#2fb4ff"})
+        cursor, seen = log.textCursor(), []
+        for at in (1, 8, 14):
+            cursor.setPosition(at)
+            seen.append(cursor.charFormat().foreground().color().name())
+        self.assertEqual(seen, ["#2fb4ff", "#ffffff", "#2fb4ff"])
 
     def test_orb_follows_the_conversation(self):
         import orb

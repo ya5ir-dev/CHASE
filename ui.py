@@ -4,15 +4,21 @@ import json
 import math
 import os
 import platform
-import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 
 import psutil
+
+import cockpit
+from core.modes import MODES
 
 if platform.system() == "Windows":
     _WIN_HIDE: dict = {"creationflags": subprocess.CREATE_NO_WINDOW}
@@ -32,8 +38,8 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QDragEnterEvent, QDropEvent, QFont,
-    QKeySequence, QPainter, QPalette, QPen, QPixmap, QRadialGradient, QShortcut,
-    QTextBlockFormat, QTextCharFormat,
+    QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut,
+    QTextBlockFormat, QTextCharFormat, QTextCursor,
 )
 # Video playback for the HUD. Part of PyQt6, so it costs no new dependency —
 # but the multimedia plugins are a separate piece of the Qt install and can be
@@ -83,11 +89,11 @@ def _read_full_config() -> dict:
 APP_VERSION  = "CHASE"
 APP_PROTOCOL = APP_VERSION.split()[-1]
 
-_DEFAULT_W, _DEFAULT_H = 1180, 760
+_DEFAULT_W, _DEFAULT_H = 1280, 800
 _MIN_W,     _MIN_H     = 820, 580
-_HEADER_H = 52
-_RIGHT_W  = 330
+_SIDE_W   = 296        # both sides, so that the dial is above the dock
 _RAIL_FROM = 960      # narrower than this, the conversation gives way to the dial
+_LEFT_FROM = 1180     # and narrower than this, the readings do
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
 
@@ -140,6 +146,7 @@ _HUE_LINKED = (
 _PALETTE_DEFAULTS: dict[str, str] = {k: getattr(C, k) for k in _HUE_LINKED}
 
 DEFAULT_UI_COLOR = _PALETTE_DEFAULTS["PRI"]
+_ACC2 = C.ACC2
 
 
 def apply_ui_accent(accent_hex: str) -> bool:
@@ -177,6 +184,8 @@ def apply_ui_accent(accent_hex: str) -> bool:
         r, g, b = colorsys.hsv_to_rgb((h + dh) % 1.0, s, v)
         setattr(C, key, "#{:02x}{:02x}{:02x}".format(
             int(r * 255 + 0.5), int(g * 255 + 0.5), int(b * 255 + 0.5)))
+    # "Busy" and "needs you" are amber, which says nothing on an amber interface.
+    C.ACC2 = "#6fd0ff" if not grey and 0.04 < acc_h < 0.18 else _ACC2
     return True
 
 
@@ -195,8 +204,8 @@ def _dark_base() -> None:
 
 
 def current_palette() -> dict[str, str]:
-    """A snapshot of the accent-linked colours currently on class C."""
-    return {k: getattr(C, k) for k in _HUE_LINKED}
+    """A snapshot of the colours on class C that follow the accent."""
+    return {k: getattr(C, k) for k in (*_HUE_LINKED, "ACC2")}
 
 
 def retheme_all_widgets(old: dict[str, str], new: dict[str, str]) -> None:
@@ -224,6 +233,8 @@ def retheme_all_widgets(old: dict[str, str], new: dict[str, str]) -> None:
                         s2 = s2.replace(o, n)
                 if s2 != ss:
                     w.setStyleSheet(s2)
+            if isinstance(w, LogWidget):
+                w.recolour(mapping)
             w.update()
         except Exception:
             pass
@@ -284,6 +295,7 @@ class _SysMetrics:
         self.net  = 0.0   
         self.gpu  = -1.0  
         self.tmp  = -1.0  
+        self.cores: deque[list[float]] = deque(maxlen=7)    # newest first
         self._lock = threading.Lock()
         self._last_net = psutil.net_io_counters()
         self._last_net_t = time.time()
@@ -312,6 +324,7 @@ class _SysMetrics:
     def _update(self):
         cpu = psutil.cpu_percent(interval=None)
         mem = psutil.virtual_memory().percent
+        self.cores.appendleft(psutil.cpu_percent(interval=None, percpu=True))
 
         nc  = psutil.net_io_counters()
         now = time.time()
@@ -441,7 +454,6 @@ class HudCanvas(QWidget):
         self.muted    = False
         self.speaking = False
         self.state    = "INITIALISING"
-        self._assistant_name = assistant_name
 
         # The holographic head that fills the HUD. If it could not be imported
         # we fall back to the old glowing core so the panel is never empty.
@@ -462,21 +474,10 @@ class HudCanvas(QWidget):
             self.hud_style = "face"
         self._core_phase = 0.0
 
-        self._tick       = 0
-        self._scale      = 1.0
-        self._tgt_scale  = 1.0
-        self._halo       = 55.0
-        self._tgt_halo   = 55.0
-        self._last_t     = time.time()
-        self._step_t     = time.time()
-        self._blink      = True
-        self._blink_tick = 0
-
-        # Rescaled-face cache: the smooth rescale is expensive, so we keep the
-        # last result and only rebuild it when the (quantised) size changes.
-
-        # What the dial shows: name -> [level drawn, level measured, text].
-        self._gauges = {k: [0.0, 0.0, "–"] for k in ("Processor", "Memory", "Graphics")}
+        self._step_t = time.time()
+        from memory.config_manager import get_mode
+        self.mode = get_mode()
+        # Readings beside the dial, for when the panel that has them is folded away.
         self._notes: list[tuple[str, str]] = []
         self._words = {"you": "", "ai": "", "step": ""}
         self._words_at = 0.0
@@ -492,9 +493,6 @@ class HudCanvas(QWidget):
         # push_visemes(). None means "no schedule; use the plain level".
         self._visemes = None
         self._vis_i = None        # first schedule frame not yet handed to the mouth
-        self._base_scale = 1.0    # slow "breathing" target; amp is added per-frame
-        self._base_halo  = 55.0
-
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
         self._tmr.start(16)
@@ -575,9 +573,6 @@ class HudCanvas(QWidget):
         if lv > self._live_amp:
             self._live_amp = lv
 
-    def set_gauge(self, name: str, level: float, text: str) -> None:
-        self._gauges[name][1:] = [max(0.0, min(1.0, level)), text]
-
     def set_notes(self, notes: list[tuple[str, str]]) -> None:
         self._notes = notes
 
@@ -589,7 +584,6 @@ class HudCanvas(QWidget):
         self._words_at = time.monotonic()
 
     def _step(self):
-        self._tick += 1
         now = time.time()
 
         # ── Live audio reactivity ────────────────────────────────────────────
@@ -636,8 +630,6 @@ class HudCanvas(QWidget):
         # starts talking. Same lesson the head's sway taught.
         self._core_phase += min(0.10, max(0.0, dt)) * (
             5.0 if self.state in ("THINKING", "PROCESSING") else 2.2 if self.speaking else 1.0)
-        for g in self._gauges.values():
-            g[0] += (g[1] - g[0]) * 0.06
 
         if self._avatar is not None and self.hud_style == "face":
             self._avatar.step(dt, amp, speaking=self.speaking,
@@ -645,52 +637,17 @@ class HudCanvas(QWidget):
                               v_open=v_open, v_wide=v_wide or 0.0,
                               v_level=v_level, v_seq=v_seq,
                               v_hop=(sched[2] if sched is not None else 0.02))
-        else:
-            # Fallback core: slow "breathing" base target, lifted by the level.
-            if now - self._last_t > (0.12 if self.speaking else 0.5):
-                if self.speaking:
-                    self._base_scale = 1.03
-                    self._base_halo  = 122.0
-                elif self.muted:
-                    self._base_scale = random.uniform(0.998, 1.002)
-                    self._base_halo  = random.uniform(15, 28)
-                else:
-                    self._base_scale = random.uniform(1.001, 1.008)
-                    self._base_halo  = random.uniform(48, 68)
-                self._last_t = now
-
-            if self.muted:
-                self._tgt_scale, self._tgt_halo = self._base_scale, self._base_halo
-            elif self.speaking:
-                self._tgt_scale = self._base_scale + amp * 0.13
-                self._tgt_halo  = self._base_halo  + amp * 95.0
-            else:
-                self._tgt_scale = self._base_scale + amp * 0.06
-                self._tgt_halo  = self._base_halo  + amp * 75.0
-
-            sp = 0.38 if self.speaking else (0.30 if amp > 0.02 else 0.15)
-            self._scale += (self._tgt_scale - self._scale) * sp
-            self._halo  += (self._tgt_halo  - self._halo)  * sp
-
-        self._blink_tick += 1
-        if self._blink_tick >= 38:
-            self._blink = not self._blink
-            self._blink_tick = 0
-            _blinked = True
-        else:
-            _blinked = False
 
         # Repaint throttling — advancing the animation state above is cheap at
         # 60 Hz, but the paint is heavy. Active (speaking, audio, thinking) runs
         # at ~30 Hz, which is the frame rate animation has used for talking
         # characters forever and is indistinguishable here; idle drops to ~20 Hz
-        # so a sleeping HUD stops pinning a CPU core. The visuals stay smooth
+        # and asleep to 12, so a sleeping HUD stops pinning a CPU core. The visuals stay smooth
         # either way because the animation state keeps stepping at 60 Hz.
-        self._paint_tick = (self._paint_tick + 1) % 6
+        self._paint_tick = (self._paint_tick + 1) % 30
         active = (self.speaking or amp > 0.02
                   or self.state in ("THINKING", "PROCESSING"))
-        if _blinked or (self._paint_tick % 2 == 0 if active
-                        else self._paint_tick % 3 == 0):
+        if self._paint_tick % (2 if active else 5 if self.state == "SLEEPING" else 3) == 0:
             # Nothing is on screen when the window is hidden or minimised, so
             # rendering the avatar into it is pure waste — and this app is meant
             # to sit running all day. The animation state above keeps stepping,
@@ -709,10 +666,9 @@ class HudCanvas(QWidget):
             return True      # never let a visibility check stop the HUD drawing
 
     # ── the dial ─────────────────────────────────────────────────────────────
-    # Everything on it is a reading. The rim counts the seconds, the three arcs
-    # are the computer's load, the ring around the centre is the voice, and the
-    # broken ring turns with what CHASE is doing: slow when it waits, fast when
-    # it thinks. Nothing is there only to look busy.
+    # The rim counts the seconds, the ring around the centre is the voice, and
+    # everything turns slowly while CHASE waits and fast while it thinks. What
+    # it looks like is the mode's business: see cockpit.py.
 
     _STATES = {"LISTENING": "Listening", "THINKING": "Thinking", "PROCESSING": "Working",
                "SLEEPING": "Asleep", "INITIALISING": "Starting up", "MUTED": "Microphone off"}
@@ -727,109 +683,11 @@ class HudCanvas(QWidget):
         return self._STATES.get(self.state, self.state.capitalize()), qcol(colour)
 
     @staticmethod
-    def _blend(col: QColor, a: float) -> QColor:
-        """Pre-mixed onto the background: Qt's opaque path is several times
-        faster than its translucent one, and all of this is lines and arcs."""
-        bg, k = qcol(C.BG), max(0.0, min(1.0, a))
-        return QColor(*(int(b + (c - b) * k) for b, c in zip(bg.getRgb()[:3], col.getRgb()[:3])))
-
-    @staticmethod
     def _px(size: float, weight=QFont.Weight.Normal) -> QFont:
         font = _f(9)
         font.setPixelSize(max(1, int(size)))
         font.setWeight(weight)
         return font
-
-    def _paint_dial(self, p: QPainter, cx: float, cy: float, r: float) -> None:
-        main, white = qcol(C.MUTED_C if self.muted else C.PRI), qcol(C.WHITE)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-
-        # Seconds, clockwise from the top. Longer marks every five.
-        now, past, ahead = time.localtime().tm_sec, [], []
-        for i in range(60):
-            a = math.radians(i * 6 - 90)
-            ca, sa, start = math.cos(a), math.sin(a), 0.945 if i % 5 == 0 else 0.968
-            (past if i <= now else ahead).append(
-                QLineF(cx + ca * r * start, cy + sa * r * start, cx + ca * r, cy + sa * r))
-        wide = max(1.2, r * 0.006)
-        p.setPen(QPen(self._blend(main, 0.20), wide))
-        p.drawLines(ahead)
-        p.setPen(QPen(self._blend(main, 0.85), wide))
-        p.drawLines(past)
-
-        # Load. Each arc starts at the top and runs clockwise, three quarters of
-        # a turn at full, which leaves the top left free for the labels.
-        thick, text = max(3.0, r * 0.018), max(11.0, min(16.0, r * 0.05))
-        for k, (name, (level, _, reading)) in enumerate(self._gauges.items()):
-            rad = r * (0.865 - 0.078 * k)
-            box = QRectF(cx - rad, cy - rad, rad * 2, rad * 2)
-            pen = QPen(self._blend(main, 0.13), thick)
-            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-            p.setPen(pen)
-            p.drawArc(box, 90 * 16, -270 * 16)
-            if level > 0.004:
-                pen.setColor(qcol(C.ACC2) if level > 0.92 else self._blend(main, 0.95))
-                p.setPen(pen)
-                p.drawArc(box, 90 * 16, int(-270 * 16 * level))
-            if r <= 190:                        # no room to name it here: see _paint_notes
-                continue
-            row, right = cy - rad, cx - r * 0.035
-            p.setFont(self._px(text, QFont.Weight.DemiBold))
-            p.setPen(white)
-            p.drawText(QRectF(right - 60, row - 12, 60, 24),
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, reading)
-            p.setFont(self._px(text))
-            p.setPen(qcol(C.TEXT_DIM))
-            p.drawText(QRectF(right - text * 2.7 - 120, row - 12, 120, 24),
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, name)
-
-    def _paint_reactor(self, p: QPainter, cx: float, cy: float, r: float) -> None:
-        main, amp, t = qcol(C.MUTED_C if self.muted else C.PRI), self._amp_disp, self._core_phase
-        accent = self._state_look()[1]
-        swell  = 1.0 + 0.10 * amp + 0.012 * math.sin(t * 1.6)
-        light  = 0.35 if self.muted else 1.0
-
-        # The light: a small hot centre with a long soft fall-off.
-        p.setPen(Qt.PenStyle.NoPen)
-        glow = QRadialGradient(cx, cy, r * 0.99)
-        for at, a in ((0.0, 0.62), (0.22, 0.44), (0.5, 0.17), (0.78, 0.05), (1.0, 0.0)):
-            glow.setColorAt(at, self._blend(main, a * light * (1 + 0.5 * amp)))
-        p.setBrush(QBrush(glow))
-        p.drawEllipse(QPointF(cx, cy), r * 0.99, r * 0.99)
-
-        # The voice: 90 rays that lengthen with the sound.
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        ring, rays = r * 0.66 * swell, []
-        loud = 0.0 if self.muted else amp
-        for i in range(90):
-            a = math.radians(i * 4)
-            ca, sa = math.cos(a), math.sin(a)
-            wave = 0.5 + 0.5 * math.sin(t * 3.1 + i * 0.9) * math.sin(t * 1.7 - i * 0.37)
-            end  = ring + r * (0.022 + 0.26 * loud * wave)
-            rays.append(QLineF(cx + ca * ring, cy + sa * ring, cx + ca * end, cy + sa * end))
-        p.setPen(QPen(self._blend(accent if loud > 0.04 else main, 0.45 + 0.5 * min(1.0, loud * 2)),
-                      max(1.4, r * 0.011)))
-        p.drawLines(rays)
-
-        # What it is doing.
-        rad = r * 0.56 * swell
-        box = QRectF(cx - rad, cy - rad, rad * 2, rad * 2)
-        pen = QPen(self._blend(accent, 0.35 if self.muted else 0.9), max(1.5, r * 0.012))
-        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-        p.setPen(pen)
-        for k in range(3):
-            p.drawArc(box, int((-t * 14 + k * 120) * 16) % 5760, 84 * 16)
-
-        words = (self._assistant_name or "").split()
-        if words:                             # a long name goes one word to a line
-            whole = " ".join(words)
-            name  = whole if len(whole) <= 12 else "\n".join(words[:3])
-            size  = min(r * 0.20, r * 1.25 / max(map(len, name.split("\n"))))
-            font = self._px(size, QFont.Weight.DemiBold)
-            font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 108)
-            p.setFont(font)
-            p.setPen(self._blend(qcol(C.WHITE), 0.55 if self.muted else 1.0))
-            p.drawText(QRectF(cx - r, cy - r, r * 2, r * 2), Qt.AlignmentFlag.AlignCenter, name)
 
     def _paint_words(self, p: QPainter, W: int, top: float, big: float) -> None:
         """What is happening, and the last thing said, large enough to read
@@ -867,10 +725,8 @@ class HudCanvas(QWidget):
             return [fm.elidedText(text, Qt.TextElideMode.ElideRight, width)]
         return [first, fm.elidedText(" ".join(words), Qt.TextElideMode.ElideRight, width)]
 
-    def _paint_notes(self, p: QPainter, with_load: bool) -> None:
-        load = [(name, g[2]) for name, g in self._gauges.items()] if with_load else []
-        # beside a small dial there is room for four lines, not five
-        for i, (label, value) in enumerate((load + self._notes)[:4]):
+    def _paint_notes(self, p: QPainter) -> None:
+        for i, (label, value) in enumerate(self._notes):
             y = 30 + i * 21
             p.setFont(self._px(13))
             p.setPen(qcol(C.TEXT_DIM))
@@ -887,20 +743,28 @@ class HudCanvas(QWidget):
         W, H   = self.width(), self.height()
         big    = max(1.0, min(1.45, H / 720))   # words grow with a large screen
         space  = max(80.0, H - self._WORDS_H * big - 24)
-        r      = min(W * 0.45, space / 2)
+        r      = min(W * 0.46, space / 2)
         cx, cy = W / 2, 14 + space / 2
 
-        self._paint_dial(p, cx, cy, r)
-        inner = r * 0.66
+        main   = qcol(C.MUTED_C if self.muted else C.PRI)
+        accent = self._state_look()[1]
+        amp    = 0.0 if self.muted else self._amp_disp
+        busy   = self.state in ("THINKING", "PROCESSING")
+        light  = 0.4 if self.muted else 1.0
+        centre, t = QPointF(cx, cy), self._core_phase
+        inner = cockpit.dial(p, self.mode, centre, r, t, amp, busy, time.localtime().tm_sec,
+                             main, accent, qcol(C.WHITE), light)
         if self._avatar is not None and self.hud_style == "face":
+            inner = r * 0.66                    # the head needs the room of the inner rings
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(qcol(C.BG))
+            p.drawEllipse(centre, inner, inner)
             head = inner * 1.72 / self._avatar.SPAN
-            main = qcol(C.MUTED_C if self.muted else C.PRI)
-            self._avatar.paint(p, cx, cy - self._avatar.SPAN * head / 2 + head, head, main,
-                               self._state_look()[1], qcol(C.BG))
+            self._avatar.paint(p, cx, cy - self._avatar.SPAN * head / 2 + head, head, main, accent, qcol(C.BG))
         else:
-            self._paint_reactor(p, cx, cy, inner)
+            cockpit.emblem(p, self.mode, centre, inner, t, amp, busy, main, accent, qcol(C.WHITE), light)
         if W > 2 * r + 240:
-            self._paint_notes(p, with_load=r <= 190)
+            self._paint_notes(p)
         if not self.asking:
             self._paint_words(p, W, H - self._WORDS_H * big, big)
         p.end()   # end deterministically so the backing store never flushes an active painter
@@ -908,6 +772,24 @@ class HudCanvas(QWidget):
 
 class LogWidget(QTextEdit):
     _sig = pyqtSignal(str)
+
+    def recolour(self, mapping: dict[str, str]) -> None:
+        """What has already been said follows a change of colour too."""
+        cur, block = QTextCursor(self.document()), self.document().begin()
+        while block.isValid():
+            part, pieces = block.begin(), []
+            while not part.atEnd():             # listed first: recolouring joins neighbours
+                pieces.append(part.fragment())
+                part += 1
+            for piece in pieces:
+                new = mapping.get(piece.charFormat().foreground().color().name())
+                if new:
+                    cur.setPosition(piece.position())
+                    cur.setPosition(piece.position() + piece.length(), QTextCursor.MoveMode.KeepAnchor)
+                    fmt = QTextCharFormat()
+                    fmt.setForeground(QColor(new))
+                    cur.mergeCharFormat(fmt)
+            block = block.next()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2787,6 +2669,173 @@ class RemoteKeyOverlay(_HudOverlay):
         self.closed.emit()
 
 
+def _ink(px: float, bold: bool = False) -> QFont:
+    return HudCanvas._px(px, QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+
+
+class _Painted(QWidget):
+    """Something still, painted once for each size and colour and then reused."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pm, self._made_for = None, None
+
+    def draw(self, p: QPainter) -> None:
+        raise NotImplementedError
+
+    def still(self) -> QPixmap:
+        now, dpr = (self.size(), C.PRI), self.devicePixelRatioF()
+        if self._pm is None or self._made_for != now or self._pm.devicePixelRatio() != dpr:
+            self._pm, self._made_for = QPixmap(self.size() * dpr), now
+            self._pm.setDevicePixelRatio(dpr)
+            self._pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(self._pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self.draw(p)
+            p.end()
+        return self._pm
+
+    def refresh(self) -> None:
+        self._pm = None
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self.still())
+        p.end()
+
+
+class _Cockpit(_Painted):
+    """The window's own surface: the frame of light around everything else."""
+
+    def draw(self, p: QPainter) -> None:
+        cockpit.frame(p, C, self.width(), self.height())
+
+
+class _Clock(_Painted):
+    def __init__(self, name: str):
+        super().__init__()
+        self.setFixedHeight(80)
+        self.name, self._said = name, ""
+
+    def tick(self) -> None:
+        now = time.strftime("%H:%M") + self.name
+        if now != self._said:
+            self._said = now
+            self.refresh()
+
+    def draw(self, p: QPainter) -> None:
+        cockpit.clock(p, C, _ink, self.width(), self.height(), self.name, time.strftime("%H:%M"),
+                      time.strftime("%A %d %B").replace(" 0", " "))
+
+
+class _Readings(_Painted):
+    """The left side: how the computer is doing, and what the microphone hears."""
+
+    _HINTS = {"LISTENING": "Go ahead", "THINKING": "One moment", "PROCESSING": "One moment",
+              "SPEAKING": "Talk over me to cut in", "INITIALISING": "Loading the AI"}
+
+    def __init__(self, hud: HudCanvas, called: Callable[[], str]):
+        super().__init__()
+        self.setFixedWidth(_SIDE_W)
+        self._hud, self._called = hud, called
+        self.rows, self.foot, self.cores = [], ("", ""), []
+        self._levels = deque([0.0] * 26, maxlen=26)
+        self._tmr = QTimer(self)
+        self._tmr.timeout.connect(self._listen)
+
+    def _boxes(self) -> tuple[QRectF, QRectF | None, QRectF]:
+        w, h, gap = self.width() - 8, self.height(), 12
+        first, last = 72 + 33 * 4, 144
+        room = h - first - last - 2 * gap
+        top  = QRectF(4, 4, w, first)
+        if room < 150:                          # too low for the cores: leave them out
+            return top, None, QRectF(4, 4 + first + gap, w, last)
+        room = min(room - 8, 330)
+        return top, QRectF(4, 4 + first + gap, w, room), QRectF(4, 4 + first + room + 2 * gap, w, last)
+
+    def draw(self, p: QPainter) -> None:
+        loads, cores, voice = self._boxes()
+        for box, inside in ((loads, lambda b: cockpit.loads(p, C, _ink, b, self.rows, self.foot)),
+                            (cores, lambda b: cockpit.cores(p, C, _ink, b, self.cores)),
+                            (voice, lambda b: (cockpit.plate(p, C, b, title=True),
+                                               cockpit.heading(p, C, _ink, b, "VOICE")))):
+            if box is not None:
+                p.setWorldTransform(cockpit.lean(box, 7))
+                inside(box)
+        p.resetTransform()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._tmr.start(70)
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self._tmr.stop()
+
+    def _listen(self) -> None:
+        self._levels.append(0.0 if self._hud.muted else self._hud._amp_disp)
+        self.update(self._boxes()[2].toAlignedRect())
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        hud, box = self._hud, self._boxes()[2]
+        state, colour = hud._state_look()
+        hint = ("Press F4 to switch it on" if hud.muted else
+                self._HINTS.get(hud.state, f'Say "Hey {self._called()}"'))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setTransform(cockpit.lean(box, 7))
+        cockpit.voice(p, C, _ink, box, state, colour, hint, self._levels)
+        p.end()
+
+
+class _Rail(_Painted):
+    """The right side: what is coming up, and the conversation."""
+
+    TODAY = 132
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedWidth(_SIDE_W)
+        self.coming: list[tuple[str, str]] = []
+
+    def draw(self, p: QPainter) -> None:
+        w, h = self.width() - 8, self.height()
+        today, talk = QRectF(4, 4, w, self.TODAY - 16), QRectF(4, self.TODAY, w, h - self.TODAY - 4)
+        for box, title in ((today, "COMING UP"), (talk, "CONVERSATION")):
+            p.setWorldTransform(cockpit.lean(box, -7))
+            cockpit.plate(p, C, box, title=True)
+            cockpit.heading(p, C, _ink, box, title)
+            if box is today:
+                cockpit.lines(p, C, _ink, box, self.coming or [("", "No reminders set. Say, for example:"),
+                                                                ("", '"Remind me at six to call home."')])
+        p.resetTransform()
+
+
+class _DockButton(QPushButton):
+    """A round instrument with its name underneath."""
+
+    def __init__(self, label: str, icon: str, tip: str):
+        super().__init__(label)
+        self._icon, self.lit = icon, False
+        self.setToolTip(tip)
+        self.setFixedSize(76, 62)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cockpit.instrument(p, C, _ink, QRectF(self.rect()), self.text(), self._icon,
+                           self.lit or self.isChecked() or self.isDown(), self.underMouse() or self.hasFocus())
+        p.end()
+
+
+class _Dock(_Painted):
+    def draw(self, p: QPainter) -> None:
+        cockpit.plate(p, C, QRectF(self.rect()).adjusted(4, 4, -4, -4), 16)
+
+
 class MainWindow(QMainWindow):
     _log_sig        = pyqtSignal(str)
     _state_sig      = pyqtSignal(str)
@@ -2801,6 +2850,7 @@ class MainWindow(QMainWindow):
     _clipboard_sig  = pyqtSignal(str)        # clipboard text changed (thread-safe)
     _confirm_sig    = pyqtSignal(str, str)   # (title, detail) — irreversible-action gate
     _confirm_hide_sig = pyqtSignal()
+    _mode_sig       = pyqtSignal(str)
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
@@ -2853,10 +2903,9 @@ class MainWindow(QMainWindow):
         self._customize_overlay: CustomizeOverlay | None = None
 
         _dark_base()
-        central = QWidget()
+        central = _Cockpit()
         central.setObjectName("Central")
         central.setStyleSheet(f"""
-            QWidget#Central {{ background: {C.BG}; }}
             QToolTip {{ background: {C.PANEL2}; color: {C.TEXT}; border: 1px solid {C.BORDER_B}; padding: 4px; }}
             QScrollBar:vertical {{ background: transparent; width: 8px; border: none; margin: 0; }}
             QScrollBar::handle:vertical {{ background: {C.BORDER_B}; border-radius: 4px; min-height: 24px; }}
@@ -2866,13 +2915,12 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         root = QVBoxLayout(central)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
-        root.addWidget(self._build_header())
+        root.setContentsMargins(22, 0, 22, 18)
+        root.setSpacing(4)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
+        body.setSpacing(6)
 
         # Center column: HUD + resizable content panel via QSplitter
         self.hud = HudCanvas(face_path, _display)
@@ -3056,14 +3104,22 @@ class MainWindow(QMainWindow):
         centre = QVBoxLayout()
         centre.setContentsMargins(0, 0, 0, 0)
         centre.setSpacing(0)
+        self._clock = _Clock(_display)
+        centre.addWidget(self._clock)
         centre.addWidget(self._center_split, stretch=1)
         centre.addWidget(self._build_command_bar())
-        body.addLayout(centre, stretch=5)
-
+        self._left_panel  = _Readings(self.hud, self.call_name)
         self._right_panel = self._build_right_panel()
-        body.addWidget(self._right_panel, stretch=0)
+        for panel in (self._left_panel, self._right_panel):
+            side = QVBoxLayout()
+            side.setContentsMargins(0, 20, 0, 0)
+            side.addWidget(panel)
+            body.addLayout(side)
+            if panel is self._left_panel:
+                body.addLayout(centre, stretch=1)
 
         root.addLayout(body, stretch=1)
+        root.addWidget(self._build_dock(), alignment=Qt.AlignmentFlag.AlignHCenter)
 
         # Quick-access drawer (floating overlay, built after central widget layout is done)
         self._quick_drawer = self._build_quick_drawer()
@@ -3091,6 +3147,7 @@ class MainWindow(QMainWindow):
         self._camera_sig.connect(self._show_camera_frame)
         self._confirm_sig.connect(self._show_confirm_banner)
         self._confirm_hide_sig.connect(self._hide_confirm_banner)
+        self._mode_sig.connect(self.set_mode)
         self._cam_stream_sig.connect(self._on_cam_stream)
         self._cam_frame_sig.connect(self._on_cam_frame)
         self._video_open_sig.connect(self._on_video_open)
@@ -3130,7 +3187,7 @@ class MainWindow(QMainWindow):
         pw = _CameraPreview._W
         ph = self._cam_preview.height()
         self._cam_preview.setGeometry(
-            cw.width() - (_RIGHT_W if cw.width() >= _RAIL_FROM else 0) - pw - 12,
+            self._middle(1.0) - pw - 12,
             max(8, self._bar_top() - ph - 14),
             pw, ph,
         )
@@ -3724,6 +3781,8 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         cw = self.centralWidget()
         self._right_panel.setVisible(cw.width() >= _RAIL_FROM)
+        self._left_panel.setVisible(cw.width() >= _LEFT_FROM)
+        cw.layout().activate()                  # what follows is placed by the result
         if self._overlay and self._overlay.isVisible():
             ow, oh = 460, 390
             self._overlay.setGeometry(
@@ -3749,7 +3808,7 @@ class MainWindow(QMainWindow):
         pw = _CameraPreview._W
         ph = self._cam_preview.height() or _CameraPreview._H
         self._cam_preview.setGeometry(
-            cw.width() - (_RIGHT_W if cw.width() >= _RAIL_FROM else 0) - pw - 12,
+            self._middle(1.0) - pw - 12,
             max(8, self._bar_top() - ph - 14),
             pw, ph,
         )
@@ -3765,20 +3824,50 @@ class MainWindow(QMainWindow):
         self._fit_video()
 
     def _update_metrics(self):
-        snap = _metrics.snapshot()
+        snap, rows = _metrics.snapshot(), []
         for name, key in (("Processor", "cpu"), ("Memory", "mem"), ("Graphics", "gpu")):
             value = snap[key]
-            self.hud.set_gauge(name, value / 100, f"{value:.0f}%" if value >= 0 else "n/a")
-        net   = snap["net"]
-        notes = [("Network", f"{net * 1024:.0f} KB/s" if net < 1 else f"{net:.1f} MB/s")]
-        if snap["tmp"] >= 0:
-            notes.append(("Heat", f"{snap['tmp']:.0f}°C"))
+            rows.append((name, value / 100, f"{value:.0f}%" if value >= 0 else "n/a"))
+        drive = Path(sys.executable).anchor if _OS == "Windows" else "/"
         try:
-            minutes = int(time.time() - psutil.boot_time()) // 60
-            notes.append(("PC on for", f"{minutes // 60} h {minutes % 60} min"))
-        except Exception:
+            disk = shutil.disk_usage(drive)
+            rows.append((f"Drive {drive.rstrip(':/' + chr(92)) or drive}", disk.used / disk.total,
+                         f"{disk.free / 1e9:.0f} GB free"))
+        except OSError:
             pass
-        self.hud.set_notes(notes)
+        net  = snap["net"]
+        net  = f"{net * 1024:.0f} KB/s" if net < 1 else f"{net:.1f} MB/s"
+        warm = f"{snap['tmp']:.0f}°C" if snap["tmp"] >= 0 else ""
+        self.hud.set_notes([(name, reading) for name, _, reading in rows[:3]] + [("Network", net)]
+                           if self._left_panel.isHidden() else [])
+        left = self._left_panel
+        left.rows, left.foot, left.cores = rows, (f"Network {net}", warm), list(_metrics.cores)
+        left.refresh()
+        if self._right_panel.isVisible():
+            coming = self._coming_up()
+            if coming != self._right_panel.coming:
+                self._right_panel.coming = coming
+                self._right_panel.refresh()
+
+    @staticmethod
+    def _coming_up() -> list[tuple[str, str]]:
+        from actions.reminder import pending
+        return [(due.strftime("%H:%M" if due.date() == date.today() else "%a %H:%M"), text)
+                for due, text, _ in pending()[:3]]
+
+    def set_mode(self, mode: str) -> None:
+        """Another character: its colour, centrepiece, voice and manner at once."""
+        from memory.config_manager import _patch_config
+        new, before = MODES[mode], current_palette()
+        _patch_config(mode=mode, ui_color=new["colour"], voice_name=new["voice"])
+        self.hud.mode = mode
+        for name, button in self._mode_btns.items():
+            button.lit = name == mode
+        apply_ui_accent(new["colour"])
+        retheme_all_widgets(before, current_palette())
+        self._log.append_log(f"SYS: {new['label']} mode.")
+        if self.on_voice_change:
+            self.on_voice_change()
 
     def _show_words(self, line: str) -> None:
         """Mirror the conversation, and each autopilot step, under the dial."""
@@ -3791,64 +3880,13 @@ class MainWindow(QMainWindow):
             step = re.match(r"\d+\. (.+)", text)
             self.hud.set_words("step", step[1][0].upper() + step[1][1:] if step else "")
 
-    def _build_header(self) -> QWidget:
-        w = QWidget()
-        w.setFixedHeight(_HEADER_H)
-        lay = QHBoxLayout(w)
-        lay.setContentsMargins(22, 0, 14, 0)
-        lay.setSpacing(4)
-
-        def label(size, colour, bold=False):
-            l = QLabel()
-            l.setFont(_f(size, bold))
-            l.setStyleSheet(f"color: {colour}; background: transparent;")
-            return l
-
-        self._clock_lbl = label(15, C.WHITE, True)
-        self._date_lbl  = label(9, C.TEXT_DIM)
-        lay.addWidget(self._clock_lbl)
-        lay.addSpacing(8)
-        lay.addWidget(self._date_lbl)
-        lay.addStretch()
-
-        # Two menus, split by how often a thing is touched: the switches flicked
-        # every day, and the things set once.
-        self._ctrl_btn, self._drawer_btn = QPushButton("Controls"), QPushButton("Settings")
-        for btn, action in ((self._ctrl_btn, self._toggle_controls), (self._drawer_btn, self._toggle_drawer)):
-            btn.setCheckable(True)
-            btn.setFixedHeight(32)
-            btn.setFont(_f(9))
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(f"""
-                QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                    border: 1px solid transparent; border-radius: 4px; padding: 0 12px; }}
-                QPushButton:hover {{ color: {C.WHITE}; background: {C.PANEL2}; }}
-                QPushButton:focus {{ border-color: {C.PRI}; }}
-                QPushButton:checked {{ color: {C.WHITE}; background: {C.PANEL2}; border-color: {C.BORDER_B}; }}
-            """)
-            btn.clicked.connect(action)
-            lay.addWidget(btn)
-        self._orb_btn = QPushButton("Shrink to orb")
-        self._orb_btn.setFixedHeight(32)
-        self._orb_btn.setFont(_f(9))
-        self._orb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._orb_btn.setStyleSheet(self._bar_style(False))
-        self._orb_btn.clicked.connect(self.hide)
-        lay.addSpacing(8)
-        lay.addWidget(self._orb_btn)
-        return w
-
     def _tick_clock(self):
-        self._clock_lbl.setText(time.strftime("%H:%M"))
-        self._date_lbl.setText(time.strftime("%A %d %B").replace(" 0", " "))
+        self._clock.tick()
 
     def _build_right_panel(self) -> QWidget:
-        w = QWidget()
-        w.setObjectName("Rail")
-        w.setFixedWidth(_RIGHT_W)
-        w.setStyleSheet(f"QWidget#Rail {{ background: {C.DARK}; border-left: 1px solid {C.BORDER}; }}")
+        w = _Rail()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(20, 6, 16, 16)
+        lay.setContentsMargins(20, _Rail.TODAY + 44, 16, 18)
         lay.setSpacing(12)
         self._log = LogWidget()
         self._log._ai_name = self._assistant_name
@@ -3859,11 +3897,38 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._drop_zone)
         return w
 
+    def _build_dock(self) -> QWidget:
+        w = _Dock()
+        row = QHBoxLayout(w)
+        row.setContentsMargins(18, 8, 18, 8)
+        row.setSpacing(0)
+
+        def button(label, icon, tip, action):
+            b = _DockButton(label, icon, tip)
+            b.clicked.connect(action)
+            row.addWidget(b)
+            return b
+        self._mode_btns = {m: button(d["label"], m, f"Switch to {d['label']} mode", lambda _=False, m=m: self.set_mode(m))
+                           for m, d in MODES.items()}
+        self._mode_btns[self.hud.mode].lit = True
+        row.addSpacing(16)
+        self._mute_btn = button("Mute", "mic", "Microphone on or off (F4)", self._toggle_mute)
+        self._interrupt_btn = button("Stop", "stop", "Stop talking (Esc)", self._do_interrupt)
+        row.addSpacing(16)
+        # Two menus, split by how often a thing is touched: the switches flicked
+        # every day, and the things set once.
+        self._ctrl_btn   = button("Controls", "sliders", "Everyday switches", self._toggle_controls)
+        self._drawer_btn = button("Settings", "gear", "Things set once", self._toggle_drawer)
+        self._ctrl_btn.setCheckable(True)
+        self._drawer_btn.setCheckable(True)
+        self._orb_btn    = button("Orb", "orb", "Shrink to the floating orb", self.hide)
+        return w
+
     def _build_command_bar(self) -> QWidget:
-        """Everything the user reaches for while talking, right under the words."""
+        """Typing, for when talking will not do."""
         w = QWidget()
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(22, 4, 22, 18)
+        lay.setContentsMargins(10, 2, 10, 6)
         lay.addStretch(1)
         inner = QWidget()
         inner.setMaximumWidth(720)
@@ -3896,10 +3961,6 @@ class MainWindow(QMainWindow):
             row.addWidget(b)
             return b
         button("Send", "Enter", self._send)
-        self._interrupt_btn = button("Stop", "Stop talking (Esc)", self._do_interrupt)
-        self._mute_btn = button("Mute", "Microphone on or off (F4)", self._toggle_mute)
-        self._mute_btn.setMinimumWidth(84)
-        self._style_mute_btn()
         return w
 
     @staticmethod
@@ -3912,7 +3973,7 @@ class MainWindow(QMainWindow):
             QPushButton:pressed {{ background: {C.PRI_GHO}; }}"""
 
     def _build_menu(self, rows) -> QWidget:
-        """A panel hung under one of the two header buttons."""
+        """A panel that opens above one of the two menu buttons."""
         w = QWidget(self.centralWidget())
         w.setObjectName("Menu")
         w.setStyleSheet(f"QWidget#Menu {{ background: {C.PANEL}; border: 1px solid {C.BORDER_A};"
@@ -4001,12 +4062,13 @@ class MainWindow(QMainWindow):
             self._ctrl_btn.setChecked(False)
 
     def _place_drawer(self, drawer, button):
-        """Under its own header button, and never past the window's edge."""
+        """Above its own button, and never past the window's edge."""
         width, cw = 296, self.centralWidget()
         drawer.setFixedWidth(width)
         drawer.adjustSize()
-        right = button.mapTo(cw, QPoint(button.width(), 0)).x()
-        drawer.setGeometry(max(12, right - width), _HEADER_H, width, drawer.sizeHint().height())
+        at, height = button.mapTo(cw, QPoint(button.width() // 2, 0)), drawer.sizeHint().height()
+        drawer.setGeometry(max(12, min(cw.width() - width - 12, at.x() - width // 2)),
+                           max(12, at.y() - height - 12), width, height)
 
     def _position_quick_drawer(self):
         self._place_drawer(self._quick_drawer, self._drawer_btn)
@@ -4664,12 +4726,12 @@ class MainWindow(QMainWindow):
     def _refresh_hud_btn(self):
         from memory.config_manager import get_hud_style
         face = get_hud_style() == "face"
-        self._hud_btn.show_as("Centre of the screen", note="Face" if face else "Reactor")
+        self._hud_btn.show_as("Centre of the screen", note="Face" if face else "Emblem")
         self._hud_btn.setToolTip(
             "An animated head that speaks your words and shows what CHASE is "
-            "doing. Tap to switch to the reactor core."
+            "doing. Tap to switch to the emblem of the mode."
             if face else
-            "A reactor core that turns with the state and moves with your voice. "
+            "The emblem of the mode, which moves with your voice. "
             "Tap to switch to the animated head.")
 
     def _toggle_hud_style(self):
@@ -4686,7 +4748,7 @@ class MainWindow(QMainWindow):
         self._refresh_hud_btn()
         self._log.append_log(
             "SYS: HUD switched to the animated face." if want == "face"
-            else "SYS: HUD switched to the reactor core.")
+            else "SYS: HUD switched to the emblem.")
 
     def _toggle_ptt(self):
         from memory.config_manager import (get_push_to_talk_enabled,
@@ -4803,7 +4865,8 @@ class MainWindow(QMainWindow):
         display = self._assistant_name.upper()
         self.setWindowTitle(display)
         self._log._ai_name = self._assistant_name
-        self.hud._assistant_name = display
+        self._clock.name = display
+        self._clock.tick()
 
         color_changed = False
         if ui_color:
@@ -4888,13 +4951,17 @@ class MainWindow(QMainWindow):
         """Where the command bar starts: floating things stop above it."""
         return self._input.mapTo(self.centralWidget(), QPoint(0, 0)).y()
 
+    def _middle(self, part: float = 0.5) -> int:
+        """Where the middle column is halfway, or at any other part of its width."""
+        return self._center_split.mapTo(self.centralWidget(), QPoint(int(self._center_split.width() * part), 0)).x()
+
     def _place_confirm(self):
         """Right above the command bar, where the eyes already are."""
         ov = self._confirm_overlay
         if ov is None:
             return
         self._centre_overlay(ov)
-        middle = self._center_split.width() // 2
+        middle = self._middle()
         ov.move(max(8, middle - ov.width() // 2), max(8, self._bar_top() - ov.height() - 14))
 
     def _hide_confirm_banner(self):
@@ -4964,7 +5031,7 @@ class MainWindow(QMainWindow):
         cw = self.centralWidget()
         pw = ClipboardPanel._W
         ph = self._clipboard_panel.sizeHint().height() or ClipboardPanel._H
-        x = (self._center_split.width() - pw) // 2
+        x = self._middle() - pw // 2
         y = max(8, self._bar_top() - ph - 14)
         self._clipboard_panel.setGeometry(x, y, pw, ph)
         self._clipboard_panel.raise_()
@@ -5001,7 +5068,7 @@ class MainWindow(QMainWindow):
 
     def _style_mute_btn(self):
         self._mute_btn.setText("Unmute" if self._muted else "Mute")
-        self._mute_btn.setStyleSheet(self._bar_style(self._muted))
+        self._mute_btn.lit = self._muted
 
     def _send(self):
         txt = self._input.text().strip()
@@ -5249,6 +5316,10 @@ class ChaseUI:
     def wait_for_api_key(self):
         while not self._win._ready:
             time.sleep(0.1)
+
+    def set_mode(self, mode: str) -> None:
+        """Thread-safe: jarvis, friday or ultron."""
+        self._win._mode_sig.emit(mode)
 
     def show_content(self, title: str, text: str):
         """Thread-safe: display content in the panel below the HUD."""

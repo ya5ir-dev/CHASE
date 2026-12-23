@@ -72,7 +72,7 @@ from actions.background_monitor import (
 from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
-    get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
+    get_push_to_talk_enabled, get_thinking_enabled, get_mode, get_turn_tuning, get_voice,
     FLAGS, get_flag, get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
 )
 from core                     import gemini as _gemini
@@ -88,6 +88,7 @@ from core.action_loader        import discover_actions
 from core.barge_in             import BargeIn
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
+from core.modes import MODES
 from core.wake_word            import WakeListener, split_call
 
 # After an answer CHASE keeps listening this long, so a follow-up needs no
@@ -857,8 +858,13 @@ class ChaseLive:
         resuming restores the server's own session state, and the safe reading
         is that it restores the voice with it — which would make the picker
         appear to do nothing. Losing context here is acceptable because changing
-        voice is a deliberate, rare act; losing it on a dropped packet was not."""
-        self.request_reconnect(keep_context=self._local is not None, reason="new voice")
+        voice is a deliberate, rare act; losing it on a dropped packet was not.
+
+        The local AI needs none of that: it takes the change as it runs."""
+        if self._local is None:
+            self.request_reconnect(keep_context=False, reason="new voice")
+        elif self.session:
+            self.session.configure(self._build_config())
 
     def _on_audio_device_change(self):
         """Microphone or speaker changed. Both streams are opened inside the
@@ -1154,10 +1160,13 @@ class ChaseLive:
                       'language. Never an archaic or aristocratic form, and never '
                       'the form from a different language than the one you are '
                       'speaking in this sentence.')
+        manner = MODES[get_mode()]["manner"]
         identity_ctx = (
             f"[IDENTITY]\n"
             f"Your name is {self._asst_name}. "
             f"Always refer to yourself as {self._asst_name}.\n"
+            f"MANNER: {manner}. This colours how you say things, never how long you talk "
+            f"or whether you help.\n"
             f"{_addr}\n\n"
         )
 
@@ -1190,10 +1199,12 @@ class ChaseLive:
             parts[0] = ("Each user message starts with [Now: ...], the current local time in "
                         "24-hour form. Work out reminder times from it. Never read it aloud.\n\n")
             turn = get_turn_tuning()
+            # Said again beside the user's words: a small model overlooks it further away.
+            # Say nothing about tools here: every wording tried made it skip some.
             return {"system": "\n".join(parts), "tools": _all_decls, "voice": get_voice(),
                     "silence_ms": turn["silence_ms"] if turn["enabled"] else 650,
                     "name": self._asst_name, "for_me": self._for_me,
-                    "status": autopilot.status, "interrupt": self.interrupt}
+                    "status": lambda: f"{autopilot.status()}. Sound {manner}", "interrupt": self.interrupt}
 
         cfg = dict(
             response_modalities=["AUDIO"],

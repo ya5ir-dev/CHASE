@@ -12,13 +12,14 @@ back. Neither window ever takes the keyboard away from what you are doing.
 """
 from __future__ import annotations
 
-import math
 import time
 
 from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
-from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF, QRadialGradient
+from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QRadialGradient
 from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
 
+import cockpit
+from core.modes import MODES
 from ui import C, _f, qcol
 
 _BOX    = 132               # the window; the light around the orb needs the room
@@ -220,6 +221,7 @@ class Orb(_Floating):
         wake   = (r - _ASLEEP) / (_AWAKE - _ASLEEP)       # 0 asleep, 1 awake
         amp, t = (0.0 if hud.muted else hud._amp_disp), hud._core_phase
         main   = qcol(C.MUTED_C if hud.muted else C.PRI)
+        state  = hud.state
         accent = qcol(C.ACC2) if self._win.asked else hud._state_look()[1]
         c = QPointF(_BOX / 2, _BOX / 2)
 
@@ -236,37 +238,11 @@ class Orb(_Floating):
             p.drawEllipse(c, reach, reach)
 
         p.setBrush(_glass(qcol(C.BG), 0.93))              # dark glass
-        p.drawEllipse(c, r, r)
-        core = QRadialGradient(c, r * 0.96)
-        hot  = (0.45 + 0.45 * wake) * (0.4 if hud.muted else 1.0)
-        for at, a in ((0.0, hot + 0.3 * amp), (0.35, hot * 0.6), (0.75, hot * 0.14), (1.0, 0.0)):
-            core.setColorAt(at, _glass(main, a))
-        p.setBrush(QBrush(core))
-        p.drawEllipse(c, r, r)
-
-        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(_glass(main, 0.45 + 0.25 * wake), 1.2))
         p.drawEllipse(c, r - 0.6, r - 0.6)
-
-        if wake > 0.3:
-            # The voice: a line around the core that the sound bends.
-            ring = QPolygonF()
-            for i in range(73):
-                a = math.radians(i * 5)
-                bend = math.sin(a * 5 + t * 3.1) * math.sin(a * 3 - t * 2.3)
-                d = r * (0.46 + 0.05 * amp + 0.20 * amp * bend)
-                ring.append(QPointF(c.x() + d * math.cos(a), c.y() + d * math.sin(a)))
-            p.setPen(QPen(_glass(qcol(C.WHITE), wake * (0.35 + 0.6 * min(1.0, amp * 2))), 1.6))
-            p.drawPolyline(ring)
-            # What it is doing: slow while it listens, fast while it thinks.
-            rad = r * 0.78
-            pen = QPen(_glass(accent, wake * 0.95), 2.4)
-            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-            p.setPen(pen)
-            for k in range(3):
-                p.drawArc(QRectF(c.x() - rad, c.y() - rad, rad * 2, rad * 2),
-                          int((-t * 40 + k * 120) * 16) % 5760, 78 * 16)
-        elif hud.muted:
+        cockpit.emblem(p, hud.mode, c, r * 0.94, t, amp, self._win.asked or state in ("THINKING", "PROCESSING"),
+                       main, accent, qcol(C.WHITE), 0.35 if hud.muted else 0.7 + 0.3 * wake)
+        if hud.muted and wake < 0.3:
             d = r * 0.5
             p.setPen(QPen(qcol(C.TEXT), 2))
             p.drawLine(QPointF(c.x() - d, c.y() + d), QPointF(c.x() + d, c.y() - d))
@@ -313,6 +289,12 @@ class Orb(_Floating):
             QMenu::item:selected {{ background: {C.PANEL2}; color: {C.WHITE}; }}
         """)
         menu.addAction("Open the large window", self._win.come_forward)
+        menu.addSeparator()
+        for m, d in MODES.items():
+            item = menu.addAction(f"{d['label']} mode", lambda m=m: self._win.set_mode(m))
+            item.setCheckable(True)
+            item.setChecked(m == self._hud.mode)
+        menu.addSeparator()
         menu.addAction("Unmute" if self._hud.muted else "Mute", self._win._toggle_mute)
         menu.addSeparator()
         menu.addAction(f"Quit {self._win._assistant_name}", QApplication.quit)
