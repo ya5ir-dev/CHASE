@@ -228,10 +228,10 @@ def _get_whisper():
         return _whisper
 
 
-def transcribe(audio) -> str:
+def transcribe(audio, **options) -> str:
     """Speech to text. `audio` is 16 kHz float32 samples, or a file."""
     segments, _ = _get_whisper().transcribe(
-        audio, language="en", beam_size=1, condition_on_previous_text=False)
+        audio, language="en", beam_size=1, condition_on_previous_text=False, **options)
     # Whisper invents a polite phrase for noise; it also says it doubts itself.
     return " ".join(s.text.strip() for s in segments if s.no_speech_prob < 0.6).strip()
 
@@ -328,8 +328,16 @@ def _get_kokoro():
     global _kokoro
     with _load_lock:
         if _kokoro is None:
+            import onnxruntime
             from kokoro_onnx import Kokoro
-            _kokoro = Kokoro(_voice_file("kokoro-v1.0.onnx"), _voice_file("voices-v1.0.bin"))
+            # Hardly slower than using every core, and it leaves room to go on
+            # listening for an interruption while the next sentence is made.
+            opts = onnxruntime.SessionOptions()
+            opts.intra_op_num_threads = min(4, os.cpu_count() or 4)
+            _kokoro = Kokoro.from_session(
+                onnxruntime.InferenceSession(_voice_file("kokoro-v1.0.onnx"), opts,
+                                             providers=["CPUExecutionProvider"]),
+                _voice_file("voices-v1.0.bin"))
         return _kokoro
 
 
@@ -356,6 +364,26 @@ _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
 # Making speech takes about a third as long as saying it, so a reply opens with
 # its first clause instead of leaving the user in silence for a whole sentence.
 _FIRST_PAUSE = re.compile(r"(?<=[.!?…])\s+|\n+|(?<=[,;:])\s+(?<=.{20})")
+
+
+# ── Commands that need no thinking ────────────────────────────────────────────
+# Whole sentences only, so nothing with more to it is ever cut short.
+_INSTANT = {phrase: action for action, phrases in {
+    "volume_up":   "volume up|turn it up|turn the volume up|turn up the volume|louder",
+    "volume_down": "volume down|turn it down|turn the volume down|turn down the volume|quieter",
+    "play_pause":  "pause the music|pause the video|pause music|resume the music|resume music|play pause",
+    "next_track":  "next song|next track|skip this song|skip song|play the next song",
+    "prev_track":  "previous song|previous track|last song|play the previous song",
+    "lock_screen": "lock my computer|lock the computer|lock my pc|lock the screen|lock my screen",
+}.items() for phrase in phrases.split("|")}
+
+
+def instant_command(text: str, name: str = "") -> dict | None:
+    """The tool call for a plain command like "volume up", without the model."""
+    words = re.findall(r"[a-z]+", text.lower())
+    extra = {"hey", "ok", "okay", "please", "chase", "jarvis", name.lower()}
+    action = _INSTANT.get(" ".join(w for w in words if w not in extra))
+    return action and {"function": {"name": "computer_settings", "arguments": {"action": action}}}
 
 
 # ── The session main.py talks to ──────────────────────────────────────────────
@@ -391,6 +419,8 @@ class LocalSession:
         self._tools   = to_tools(config["tools"])
         self._voice   = config["voice"]
         self._silence = config.get("silence_ms", 650)
+        self._name    = config.get("name", "")
+        self._for_me  = config.get("for_me", lambda heard: True)
         self._cancel  = threading.Event()
         self._tasks: list = []
 
@@ -469,7 +499,7 @@ class LocalSession:
             self._cancel.clear()
             if isinstance(item, np.ndarray):
                 text, images = await asyncio.to_thread(transcribe, item), []
-                if not re.search(r"\w", text):
+                if not re.search(r"\w", text) or not self._for_me(text):
                     continue
                 self._out.put_nowait(_content(heard=text))
             else:
@@ -481,14 +511,17 @@ class LocalSession:
             if images:
                 message["images"] = images
             self._history.append(message)
-            if await self._answer():
+            if await self._answer(instant_command(text, self._name)):
                 self._out.put_nowait(_content(done=True))
 
-    async def _answer(self) -> bool:
+    async def _answer(self, command: dict | None = None) -> bool:
         """Reply to the conversation so far, running tools as asked. False when
         an image is about to follow and the turn is therefore not over."""
         for _ in range(12):                   # a runaway chain of tools ends here
-            text, calls, used = await asyncio.to_thread(self._generate)
+            if command:
+                text, calls, used, command = "", [command], 0, None
+            else:
+                text, calls, used = await asyncio.to_thread(self._generate)
             reply = {"role": "assistant", "content": text}
             if calls and not self._cancel.is_set():
                 reply["tool_calls"] = calls

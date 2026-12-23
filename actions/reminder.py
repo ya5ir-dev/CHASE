@@ -1,10 +1,11 @@
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 _CNW: dict = (
@@ -284,6 +285,72 @@ def _schedule_linux(target_dt: datetime, task_name: str,
     print("[Reminder] ❌ Neither systemd-run nor at found on this Linux system.")
     return ""
 
+def pending() -> list[tuple[datetime, str, Path]]:
+    """Reminders still to come, soonest first. The waiting script IS the record:
+    it holds the message, its name holds the time, and it deletes itself."""
+    found = []
+    for path in _scripts_dir().glob("CHASEReminder_*.py"):
+        try:
+            due  = datetime.strptime("_".join(path.stem.split("_")[1:3]), "%Y%m%d_%H%M%S")
+            text = re.search(r'^message = (".*")$', path.read_text(encoding="utf-8"), re.M)
+            if due > datetime.now():
+                found.append((due, json.loads(text.group(1)), path))
+        except (OSError, ValueError, AttributeError):
+            continue
+    return sorted(found)
+
+
+_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _due(day: str, clock: str) -> datetime:
+    """Calendar arithmetic belongs here: the model gets "tonight" wrong."""
+    now, day = datetime.now(), day.lower()
+    at = datetime.strptime(clock, "%H:%M").time()
+    named = next((i for i, d in enumerate(_DAYS) if d in day), None)
+    if named is not None:
+        due = datetime.combine(now.date() + timedelta(days=(named - now.weekday()) % 7), at)
+        return due if due > now else due + timedelta(days=7)
+    if "after tomorrow" in day:
+        ahead = 2
+    elif "tomorrow" in day:
+        ahead = 1
+    elif any(w in day for w in ("today", "tonight", "this ")):
+        ahead = 0
+    else:
+        return datetime.combine(datetime.strptime(day, "%Y-%m-%d"), at)
+    return datetime.combine(now.date() + timedelta(days=ahead), at)
+
+
+def _when(due: datetime) -> str:
+    days = (due.date() - datetime.now().date()).days
+    day  = {0: "today", 1: "tomorrow"}.get(days, due.strftime("on %A %d %B"))
+    return f"{day} at {due.strftime('%I:%M %p').lstrip('0')}"
+
+
+def _cancel(message: str) -> str:
+    waiting = pending()
+    if not waiting:
+        return "There are no reminders or timers waiting."
+    words  = set(re.findall(r"\w+", message.lower())) - {"the", "a", "my", "to"}
+    score  = lambda text: len(words & set(re.findall(r"\w+", text.lower())))
+    best   = max(score(text) for _, text, _ in waiting)
+    chosen = [w for w in waiting if best and score(w[1]) == best]
+    if words & {"all", "everything", "every"}:
+        chosen = waiting
+    elif len(waiting) == 1 and words <= {"reminder", "timer", "alarm"}:
+        chosen = waiting                  # "cancel the timer", and there is only one
+    elif len(chosen) != 1:
+        return ("Nothing was cancelled. Ask which one: "
+                + "; ".join(f"{text} {_when(due)}" for due, text, _ in (chosen or waiting)))
+    for _, _, path in chosen:
+        path.unlink(missing_ok=True)      # this alone silences it on every system
+        if _get_os() == "windows":
+            subprocess.run(["schtasks", "/Delete", "/TN", path.stem, "/F"],
+                           capture_output=True, **_CNW)
+    return "Cancelled: " + "; ".join(f"{text} {_when(due)}" for due, text, _ in chosen)
+
+
 def reminder(
     parameters: dict,
     response=None,
@@ -291,24 +358,46 @@ def reminder(
     session_memory=None,
 ) -> str:
 
-    date_str = parameters.get("date", "").strip()
-    time_str = parameters.get("time", "").strip()
-    message  = parameters.get("message", "Reminder").strip()
+    action   = str(parameters.get("action") or "set").lower().strip()
+    date_str = str(parameters.get("date") or "").strip()
+    time_str = str(parameters.get("time") or "").strip()
+    message  = str(parameters.get("message") or "").strip()
 
-    if not date_str or not time_str:
-        return "I need both a date and a time to set a reminder."
+    if action == "list":
+        return "\n".join(f"{text} {_when(due)}" for due, text, _ in pending()) or \
+               "There are no reminders or timers waiting."
+    if action == "cancel":
+        return _cancel(message)
 
-    try:
-        target_dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M")
-    except ValueError:
-        return "I couldn't parse that date or time. Please use YYYY-MM-DD and HH:MM."
+    message = message or "Timer finished"
+    # A clock time wins if both were given: it is what the user would have said.
+    if parameters.get("in_minutes") and not (date_str and time_str):
+        try:
+            wait = timedelta(minutes=float(parameters["in_minutes"]))
+            target_dt = datetime.now() + wait
+        except (ValueError, OverflowError):
+            return "I couldn't work out how long that is. Give a number of minutes."
+    elif time_str and not date_str:       # guessing the day would be worse than asking
+        return "Not set yet: the day is missing. Call this again with it, e.g. today or tomorrow."
+    elif not date_str or not time_str:
+        return "I need a date and a time, or a number of minutes, to set a reminder."
+    else:
+        try:
+            target_dt = _due(date_str, time_str)
+        except ValueError:
+            return ("I couldn't parse that date or time. Use today, tomorrow, a weekday or "
+                    "YYYY-MM-DD, and HH:MM.")
 
     if target_dt <= datetime.now():
         return "That time has already passed — I can't set a reminder in the past."
 
     os_name    = _get_os()
     safe_msg   = _sanitise(message)
-    task_name  = f"CHASEReminder_{target_dt.strftime('%Y%m%d_%H%M%S')}"
+    task_name  = base = f"CHASEReminder_{target_dt.strftime('%Y%m%d_%H%M%S')}"
+    n = 1
+    while (_scripts_dir() / f"{task_name}.py").exists():   # two at the same moment
+        n += 1
+        task_name = f"{base}_{n}"
 
     try:
         script_path = _write_notify_script(task_name, safe_msg, os_name)
@@ -331,37 +420,48 @@ def reminder(
         return "I couldn't register the reminder with the system scheduler."
 
     if player:
-        player.write_log(f"[Reminder] ✅ {date_str} {time_str} — {safe_msg[:40]}")
+        player.write_log(f"[Reminder] ✅ {target_dt:%Y-%m-%d %H:%M} — {safe_msg[:40]}")
 
-    friendly_time = target_dt.strftime("%B %d at %I:%M %p")
-    return f"Reminder set for {friendly_time}."
+    left = round((target_dt - datetime.now()).total_seconds())
+    if left < 3600:           # the clock time alone hides a nine-second timer
+        minutes, seconds = divmod(left, 60)
+        length = " ".join(f"{n} {unit}" for n, unit in ((minutes, "min"), (seconds, "s")) if n)
+        return f"Set: {safe_msg}, in {length} ({_when(target_dt)})."
+    return f"Set: {safe_msg}, {_when(target_dt)}."
 
 
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "reminder",
-    "description": "Sets a timed reminder using Task Scheduler.",
+    "description": (
+        "Timers, alarms and reminders: set, list or cancel them. "
+        "It is announced out loud, and shown as a notification even if CHASE is closed."
+    ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
+            "action": {
+                "type": "STRING",
+                "description": "set (default) | list | cancel"
+            },
             "date": {
                 "type": "STRING",
-                "description": "Date in YYYY-MM-DD format"
+                "description": "The day, in the user's own word: today, tonight, tomorrow, friday. YYYY-MM-DD only for a calendar date. Always given together with time"
             },
             "time": {
                 "type": "STRING",
                 "description": "Time in HH:MM format (24h)"
             },
+            "in_minutes": {
+                "type": "NUMBER",
+                "description": "Only when the user gives a length of time: 'in 20 minutes', 'a 90 second timer' (1.5). Never for a clock time or a day such as 'at 8' or 'tomorrow': use date and time for those."
+            },
             "message": {
                 "type": "STRING",
-                "description": "Reminder message text"
+                "description": "What it is for, e.g. 'call mom' or 'pasta timer'. To cancel: words from the one to cancel, or 'all'"
             }
         },
-        "required": [
-            "date",
-            "time",
-            "message"
-        ]
+        "required": []
     },
     "handler": reminder,
 }

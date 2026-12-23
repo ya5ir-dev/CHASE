@@ -30,15 +30,20 @@ To use Google's Gemini instead, add `"ai_provider": "gemini"` and your `gemini_a
 
 ## What it can do
 
-- **Talk:** live voice conversation, or type instead. Push-to-talk is Ctrl+Space.
-- **Control the computer:** apps, volume, brightness, windows, keyboard and mouse.
+- **Talk:** live voice conversation, or type instead. Push-to-talk is Ctrl+Space. Talk over a reply, or say "stop", to interrupt it.
+- **Control the computer:** apps, music, volume, brightness, windows, keyboard and mouse. Plain commands such as "next song" or "volume up" run at once, without the AI.
+- **Dictate:** hold Right Ctrl in any app, speak, let go, and your words are typed there (Windows; switch it on under CONTROLS).
+- **Work on selected text:** highlight something and say "explain this" or "make this more polite".
 - **Files:** find, read, write, move, rename and organise files in your user folder. Say "undo" to reverse a change.
 - **Web:** search, news, weather, and browser control.
 - **See:** answer questions about your screen or webcam.
-- **Remember:** keeps facts about you in a local file you can view and delete.
-- **Remind:** schedules reminders through your operating system.
+- **Remember:** keeps facts about you in a local file you can view and delete, and can look up what was said in past conversations.
+- **Remind:** timers, alarms and reminders, spoken aloud. The notification appears even when CHASE is closed. Ask what is set, or cancel one.
+- **Notes and lists:** "add milk to my shopping list", "what's on my to-do list".
 - **Phone:** press Remote Control and scan the QR code to use it from your phone on the same Wi-Fi.
 - **Plugins:** copy `plugins/_template.py`, edit it, and restart.
+
+In a busy room, switch on **NAME ONLY** under CONTROLS. CHASE then ignores anything that does not include its name, except a follow-up straight after its reply.
 
 The optional wake phrase is still **"Hey Jarvis"**, because that is the phrase the ready-made voice model was trained on.
 
@@ -68,12 +73,13 @@ The optional wake phrase is still **"Hey Jarvis"**, because that is the phrase t
 | Settings, and the Gemini key if you use one | `config/api_keys.json` (plain text, so treat it like a password) |
 | Phone connection certificate | `config/certs/` |
 | What CHASE remembers | `memory/long_term.json` |
+| Past conversations (90 days), notes and lists | `memory/chase.db` (not encrypted; delete conversations from the MEMORY panel) |
 
-Git ignores all three. Your voice, screen and conversations stay on this computer. Web searches, weather, flights and similar requests still go to the internet. If you switch to Gemini, your voice is streamed to Google.
+Git ignores all of these. Your voice, screen and conversations stay on this computer. Web searches, weather, flights and similar requests still go to the internet. If you switch to Gemini, your voice is streamed to Google.
 
 ## Credits and licence
 
-Original project: **Mark LV** by FatihMakes ([GitHub](https://github.com/FatihMakes/Mark-LV), [YouTube](https://www.youtube.com/@FatihMakes)). CHASE renames it, runs the AI locally, and changes its file handling, memory storage, network access and confirmations.
+Original project: **Mark LV** by FatihMakes ([GitHub](https://github.com/FatihMakes/Mark-LV), [YouTube](https://www.youtube.com/@FatihMakes)). CHASE renames it, runs the AI locally, adds the features above, and changes its file handling, memory storage, network access and confirmations.
 
 Licensed under [Creative Commons BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): personal and non-commercial use only, with credit. See `LICENSE`.
 

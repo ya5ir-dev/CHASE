@@ -41,7 +41,9 @@ import time
 import json
 import sys
 import traceback
+from collections import deque
 from datetime import datetime
+from difflib import get_close_matches
 from pathlib import Path
 
 import sounddevice as sd
@@ -71,10 +73,13 @@ from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
-    get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
+    FLAGS, get_flag, get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
 )
 from core                     import gemini as _gemini
 from core                     import local_ai
+from core                     import dictation
+from memory                   import store
+from actions.reminder         import pending as pending_reminders
 from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
@@ -262,7 +267,8 @@ def _describe_limits(has_vision: bool, has_mic: bool) -> str:
         "- You act on this machine only. You cannot reach the user's other "
         "devices, accounts or hardware except through the tools listed above.",
         "- You remember what is in the memory block and what has been said this "
-        "session. Anything else you were told before is gone unless it was saved.",
+        "session. For earlier conversations use recall_memory; if it finds nothing, "
+        "say you have no record rather than guessing.",
     ]
     if has_vision:
         out.append(
@@ -323,6 +329,32 @@ def _is_repeat_chunk(txt: str, buf: list) -> bool:
         return bool(buf) and txt == buf[-1]
     joined = " ".join(buf)
     return txt in joined
+
+_STOP_WORDS = {"stop", "wait", "quiet", "enough", "pause", "hush", "shush", "silence"}
+_FILLER     = {"okay", "ok", "please", "now", "hey", "it", "that", "be", "just", "talking"}
+
+
+def _new_words(heard: str, said: str) -> tuple[list, list]:
+    """The telling words of `heard`, and those of them CHASE has not been saying."""
+    said  = re.findall(r"[a-z']+", said.lower())
+    words = [w for w in re.findall(r"[a-z']+", heard.lower())[-10:]   # echo may come first
+             if len(w) > 2 and w not in ("the", "and")]
+    # Close counts as said: the echo of "robot" is easily heard as "robots".
+    return words, [w for w in words if not get_close_matches(w, said, 1, 0.75)]
+
+
+def _is_interruption(heard: str, said: str, names: set, name_only: bool) -> str:
+    """Did a person speak over CHASE, or did the microphone hear CHASE?
+
+    Loudness cannot settle that on speakers, but the words can: an echo only
+    ever contains what CHASE is saying. "yes" for stop or a name, "maybe" for
+    other new words, which a badly heard echo can also produce, "" for neither."""
+    spoken = set(re.findall(r"[a-z']+", said.lower()))
+    if (set(re.findall(r"[a-z']+", heard.lower())) & (_STOP_WORDS | names)) - spoken:
+        return "yes"
+    words, new = _new_words(heard, said)
+    return "maybe" if not name_only and len(new) >= 2 and len(new) * 2 >= len(words) else ""
+
 
 def _clean_transcript(text: str) -> str:    
     text = _CTRL_RE.sub("", text)
@@ -452,6 +484,8 @@ TOOL_DECLARATIONS = [
             "The prompt lists the keys it did not have room for under "
             "'[ALSO REMEMBERED]' — if the user asks about anything named there, "
             "call this FIRST. "
+            "It also searches past conversations: use it for 'what did we talk about "
+            "yesterday' or 'what did I say about the car'. "
             "Also call it before saying you do not know something personal, and "
             "when the user asks what you remember about them (leave query empty "
             "for everything). "
@@ -467,6 +501,10 @@ TOOL_DECLARATIONS = [
                         "(e.g. 'ayse', 'coffee', 'projects'). "
                         "Leave empty to list everything stored."
                     ),
+                },
+                "date": {
+                    "type": "STRING",
+                    "description": "YYYY-MM-DD, to look at the conversations of one day",
                 },
             },
             "required": [],
@@ -588,6 +626,23 @@ class ChaseLive:
         # handed to the device far faster than they play, so "now" ran the lips
         # ahead of the words and cut every schedule short. 0 = nothing playing.
         self._play_cursor          = 0.0
+        # Switches from the CONTROLS panel, kept here because the microphone
+        # callback needs them many times a second.
+        self._flags                = {k: get_flag(k) for k in FLAGS}
+        self._names                = {"chase", "jarvis"}
+        self._last_spoke           = 0.0     # when CHASE last finished talking
+        self._said                 = ""      # words of the reply being spoken
+        # Voice interruption: recent microphone blocks, and which held a voice.
+        self._over                 = deque(maxlen=94)    # ~6 s of (block, is_voice)
+        self._over_busy            = False
+        self._over_maybe           = False   # the last check heard new words too
+        self._over_next            = 0.0     # not before this time
+        self._voice_cut            = False   # a voice stopped a reply; nothing heard since
+        self._cut_said             = ""      # what that reply had been saying
+        # Dictation: a list while the key is held, else None.
+        self._dictated: list | None = None
+        self._dictation_key        = None
+        self.ui.on_flag           = self._on_flag
         self.ui.on_push_to_talk   = self.set_push_to_talk
         self.ui.ptt_hold          = self._on_ptt
         self.ui.on_text_command   = self._on_text_command
@@ -668,6 +723,8 @@ class ChaseLive:
                 self.set_push_to_talk(True)
             except Exception as e:
                 print(f"[CHASE] ⚠ Push-to-talk unavailable: {e}")
+        if self._flags["dictation"]:
+            self._on_flag("dictation", True)
         # UI control surface for the Wake Word settings section.
         self.ui.wake_is_ready    = wake_is_ready          # () -> bool
         self.ui.wake_get_state   = self._wake_state       # () -> dict
@@ -863,6 +920,7 @@ class ChaseLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
+        store.log_turn("User", text)
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -877,8 +935,13 @@ class ChaseLive:
 
     def set_speaking(self, value: bool):
         with self._speaking_lock:
-            self._is_speaking = value
+            was, self._is_speaking = self._is_speaking, value
+        if was and not value:
+            self._last_spoke = time.monotonic()
         if value:
+            if not was:
+                self._over.clear()
+                self._over_maybe = False
             self._tail_until = 0.0
         else:
             # Hold the guard open across the device's own output latency plus a
@@ -923,9 +986,91 @@ class ChaseLive:
             pass
         return scope
 
+    # ── Switches, name-only mode, dictation, talking over a reply ────────────
+
+    def _on_flag(self, key: str, value: bool) -> None:
+        self._flags[key] = value
+        if key == "dictation":
+            from core.hotkey import PushToTalk
+            if self._dictation_key:
+                self._dictation_key.stop()
+                self._dictation_key = None
+            if value:
+                self._dictation_key = PushToTalk(self._on_dictate, ("rctrl",))
+                if self._dictation_key.start() != "global":
+                    self.ui.write_log("SYS: Dictation is only available on Windows.")
+
+    def _for_me(self, heard: str) -> bool:
+        """Should this sentence be answered? Decided here, on the words alone."""
+        words = set(re.findall(r"[a-z']+", heard.lower()))
+        cut, self._voice_cut = self._voice_cut, False
+        if cut and not set(_new_words(heard, self._cut_said)[1]) - _STOP_WORDS - self._names - _FILLER:
+            return False                # only "stop", or the tail of its own voice
+        if not self._flags["name_only"] or self._ptt_enabled or self._phone_active:
+            return True
+        # Straight after a reply is a follow-up, and needs no name.
+        return bool(words & self._names) or time.monotonic() - self._last_spoke < 12
+
+    def _on_dictate(self, held: bool) -> None:
+        """Dictation key pressed or released, on the hotkey thread."""
+        if held:
+            if self.ui.muted:
+                self.ui.write_log("SYS: The microphone is muted, so dictation is off.")
+                return
+            if self._is_speaking:
+                self.interrupt()
+            self._dictated = []
+            return
+        blocks, self._dictated = self._dictated, None
+        if not blocks or len(blocks) * CHUNK_SIZE < 0.4 * SEND_SAMPLE_RATE:
+            return                      # a shortcut using that key, not speech
+        try:
+            pcm  = np.frombuffer(b"".join(blocks), np.int16).astype(np.float32) / 32768
+            text = local_ai.transcribe(pcm, vad_filter=True)
+            if text and not dictation.type_text(text + " "):
+                self.ui.write_log("SYS: Windows would not let me type into that window.")
+        except Exception as e:
+            self.ui.write_log(f"ERR: Dictation failed — {str(e)[:120]}")
+
+    def _listen_over_reply(self, block: bytes, voice: bool) -> None:
+        """CHASE is talking. Called from the microphone thread for each block."""
+        self._over.append((block, voice))
+        # 3 of the last 20 (~1.3 s): a low bar, since a wrong guess costs only a
+        # look at the words, and on loud speakers a real voice clears no higher one.
+        if (sum(v for _, v in list(self._over)[-20:]) >= 3 and not self._over_busy
+                and time.monotonic() > self._over_next):
+            self._over_busy = True
+            threading.Thread(target=self._check_over_reply, daemon=True).start()
+
+    def _check_over_reply(self) -> None:
+        try:
+            # All ~6 s, echo included: cut close to the voice, the words are lost.
+            pcm    = np.frombuffer(b"".join(b for b, _ in list(self._over)), np.int16)
+            heard  = local_ai.transcribe(pcm.astype(np.float32) / 32768)
+            verdict = _is_interruption(heard, self._said, self._names, self._flags["name_only"])
+            sure    = verdict == "yes" or (verdict == "maybe" and self._over_maybe)
+            self._over_maybe = verdict == "maybe"
+            if self._is_speaking and sure:
+                self._voice_cut, self._cut_said = True, self._said
+                # What was said so far is the start of the next request.
+                blocks = list(self._over)
+                start  = next((i for i in range(len(blocks))
+                               if sum(v for _, v in blocks[i:i + 12]) >= 3), 0)
+                for b, _ in blocks[max(0, start - 3):]:
+                    self._loop.call_soon_threadsafe(
+                        self.out_queue.put_nowait, {"data": b, "mime_type": "audio/pcm"})
+                self.interrupt()
+        except Exception as e:
+            print(f"[CHASE] Voice interrupt: {e}")
+        finally:
+            self._over_next = time.monotonic() + 0.4
+            self._over_busy = False
+
     def _on_ptt(self, held: bool) -> None:
         """Chord pressed or released — may arrive on the hotkey thread."""
         self._ptt_held = held
+        if held and self._is_speaking:
+            self.interrupt()            # holding the key means "listen to me"
         if held:
             # Holding the key is also a way to wake it, so push-to-talk works
             # without having to say the wake word first.
@@ -990,6 +1135,7 @@ class ChaseLive:
         except Exception:
             self._asst_name = "CHASE"
             _user_name = ""
+        self._names = {"chase", "jarvis", self._asst_name.lower()}
 
         memory     = load_memory()
         mem_str    = format_memory_for_prompt(memory)
@@ -1052,7 +1198,8 @@ class ChaseLive:
                         "24-hour form. Work out reminder times from it. Never read it aloud.\n\n")
             turn = get_turn_tuning()
             return {"system": "\n".join(parts), "tools": _all_decls, "voice": get_voice(),
-                    "silence_ms": turn["silence_ms"] if turn["enabled"] else 650}
+                    "silence_ms": turn["silence_ms"] if turn["enabled"] else 650,
+                    "name": self._asst_name, "for_me": self._for_me}
 
         cfg = dict(
             response_modalities=["AUDIO"],
@@ -1183,7 +1330,13 @@ class ChaseLive:
                 # the executor deliberately — it is a dictionary scan over a few
                 # hundred short strings, and a thread hop would cost more than
                 # the work itself.
-                result = search_memory(args.get("query", ""), limit=8)
+                query, day = args.get("query") or "", args.get("date") or ""
+                talks  = await asyncio.to_thread(store.search_conversations, query, day)
+                result = "" if day and not query else search_memory(query, limit=8)
+                if talks:
+                    result += "\n\nFrom past conversations:\n" + talks
+                elif day:
+                    result += f"\n\nNo conversation is on record for {day}."
 
             elif name == "undo":
                 if str(args.get("action", "")).lower().strip() == "list":
@@ -1342,6 +1495,10 @@ class ChaseLive:
         loop = asyncio.get_event_loop()
 
         def callback(indata, frames, time_info, status):
+            if self._dictated is not None:
+                if len(self._dictated) * CHUNK_SIZE < 120 * SEND_SAMPLE_RATE:
+                    self._dictated.append(indata.tobytes())
+                return              # these words are for another window
             # ── Wake-word gate ───────────────────────────────────────────────
             # While asleep, the mic audio NEVER goes to Gemini (nothing is
             # streamed, so CHASE can't respond to speech not addressed to it and
@@ -1367,14 +1524,15 @@ class ChaseLive:
             # the echo of what we are playing right now", sustained long enough
             # that a cough or a keystroke cannot trigger it.
             if chase_speaking:
-                # Nothing is streamed while CHASE talks.
-                #
-                # Interrupting by voice used to live here: `EchoGuard` can pick a
-                # user out from under our own echo, and `core/echo.py` still does
-                # that for the tail below. Re-enabling is small — classify each
-                # block here and call interrupt() after `required_blocks` of
-                # agreement — but it depends on the listener's room, so it stays
-                # out until it can be tried on real hardware.
+                # Nothing is streamed while CHASE talks. The echo guard points at
+                # blocks that sound like someone else; the words then decide
+                # (see _is_interruption), which holds up in a room it misjudges.
+                if (self._local and self._flags["voice_interrupt"] and not self.ui.muted
+                        and not self._phone_active and not self._ptt_enabled):
+                    level = _pcm_level(indata)
+                    voice = self._echo.is_user_speech(indata, SEND_SAMPLE_RATE, level)
+                    self._listen_over_reply(indata.tobytes(), voice or (
+                        level > max(0.1, 1.4 * self._echo.expected_level)))
                 return
 
             # ── Echo tail ────────────────────────────────────────────────────
@@ -1550,12 +1708,15 @@ class ChaseLive:
                             # sailed straight back in, which logged the answer
                             # twice AND made the avatar mouth it twice.
                             if txt and not _is_repeat_chunk(txt, out_buf):
+                                if not out_buf:
+                                    self._said = ""      # a new reply
                                 out_buf.append(txt)
                                 # Hand the words to the mouth as they arrive, so
                                 # the avatar can form the consonants the audio
                                 # alone cannot show. Pure string work — it adds
                                 # nothing measurable to the response path.
                                 self._visemes.feed_text(txt)
+                                self._said = (self._said + " " + txt)[-1500:]
 
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
@@ -1582,6 +1743,7 @@ class ChaseLive:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
+                                store.log_turn("User", full_in)
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -1601,6 +1763,7 @@ class ChaseLive:
                                 self._last_out_logged = full_out
                                 self.ui.write_log(f"{self._asst_name}: {full_out}")
                                 self._session_log.append(f"{self._asst_name}: {full_out}")
+                                store.log_turn(self._asst_name, full_out)
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "chase",
@@ -1956,6 +2119,27 @@ class ChaseLive:
             except Exception as e:
                 print(f"[Monitor] ⚠️ Could not send alert: {e}")
 
+    # ── Reminders ───────────────────────────────────────────────────────────────
+
+    async def _run_reminders(self) -> None:
+        """Say a reminder aloud when it comes due. The notification is separate
+        and comes from Windows, so it appears even when CHASE is closed."""
+        waiting: dict = {}
+        while True:
+            due = [m for m in waiting.values() if m[0] <= datetime.now()]
+            if due and not self._is_speaking and not self._turn_open:
+                waiting = {k: m for k, m in waiting.items() if m not in due}
+                text = "; ".join(m[1] for m in due)
+                self.ui.write_log(f"SYS: ⏰ {text}")
+                await self.session.send_client_content(turns={"role": "user", "parts": [{"text": (
+                    f"[REMINDER DUE NOW] {text}\nThis is an alert, not a request: "
+                    "tell the user in one short sentence and call no tool.")}]}, turn_complete=True)
+            # Those already due stay: their script has just deleted itself.
+            now = datetime.now()
+            waiting = {k: m for k, m in waiting.items() if m[0] <= now}
+            waiting.update({p.stem: (d, t) for d, t, p in await asyncio.to_thread(pending_reminders)})
+            await asyncio.sleep(1)
+
     # ── Background monitor ──────────────────────────────────────────────────────
 
     async def _run_background_monitor(self) -> None:
@@ -2080,6 +2264,7 @@ class ChaseLive:
                         turn_complete=True,
                     )
                     self.ui.write_log(f"[Web]: {text}")
+                    store.log_turn("User", text)
                 else:
                     print(f"[Dashboard] Dropped command (no session): {text}")
             except asyncio.TimeoutError:
@@ -2206,6 +2391,7 @@ class ChaseLive:
                     tg.create_task(self._run_background_monitor())
                     tg.create_task(self._run_proactive_mode())
                     tg.create_task(self._run_sleep_watch())
+                    tg.create_task(self._run_reminders())
                     if self._dashboard:
                         tg.create_task(self._relay_phone_audio())
 
@@ -2357,7 +2543,21 @@ class ChaseLive:
             print(f"[CHASE] Reconnecting in {delay}s...")
             await asyncio.sleep(delay)
 
+def _already_running() -> bool:
+    """Two copies would hear each other and hold a conversation."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW(None, False, "Local\\CHASE-assistant")   # held until the process ends
+    return ctypes.get_last_error() == 183                    # ERROR_ALREADY_EXISTS
+
+
 def main():
+    if _already_running():
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, "CHASE is already running.", "CHASE", 0x40)
+        return
     ui = ChaseUI("face.png")
 
     def runner():

@@ -333,7 +333,10 @@ def focus_search():
     if _OS == "Darwin": pyautogui.hotkey("command", "l")
     else:               pyautogui.hotkey("ctrl", "l")
 
-def pause_video():      pyautogui.press("space")
+# The media key, not the space bar: space types into whatever window has focus.
+def pause_video():      pyautogui.press("playpause")
+def next_track():       pyautogui.press("nexttrack")
+def prev_track():       pyautogui.press("prevtrack")
 
 def refresh_page():
     if _OS == "Darwin": pyautogui.hotkey("command", "r")
@@ -604,6 +607,8 @@ ACTION_MAP: dict[str, callable] = {
     "screen_off":          sleep_display,
     "pause_video":         pause_video,
     "play_pause":          pause_video,
+    "next_track":          next_track,
+    "prev_track":          prev_track,
     "close_app":           close_app,
     "close_window":        close_window,
     "full_screen":         full_screen,
@@ -710,6 +715,9 @@ _ALIASES = {
     "show_desktop":    ("minimise everything", "go to desktop"),
     "lock_screen":     ("lock", "lock the pc", "lock computer"),
     "sleep_display":   ("screen off", "turn off the screen", "display off"),
+    "play_pause":      ("pause music", "resume music", "pause the video", "stop the music"),
+    "next_track":      ("next song", "skip song", "skip this"),
+    "prev_track":      ("previous song", "last song"),
     "dark_mode":       ("night mode", "light mode", "toggle theme"),
     "toggle_wifi":     ("wifi", "wi-fi", "internet off", "internet on"),
     "task_manager":    ("processes", "task list"),
@@ -931,7 +939,7 @@ TOOL = {
                     "The exact action. Prefer this over `description` — pick one of: "
                     "volume_up | volume_down | volume_set | mute | "
                     "brightness_up | brightness_down | sleep_display | "
-                    "pause_video | close_app | close_window | full_screen | "
+                    "play_pause | next_track | prev_track | close_app | close_window | full_screen | "
                     "minimize | maximize | snap_left | snap_right | "
                     "switch_window | show_desktop | task_manager | focus_search | "
                     "refresh_page | close_tab | new_tab | next_tab | prev_tab | "

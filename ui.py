@@ -2343,15 +2343,34 @@ class MemoryOverlay(_HudOverlay):
             scroll.setWidget(inner)
             self._lay.addWidget(scroll)
 
+        from memory import store
+        said = store.count_conversations()
+        talk = QLabel(f"{said} lines of past conversation, kept {store.KEEP_DAYS} days on this "
+                      f"computer so you can ask about them later.")
+        talk.setWordWrap(True)
+        talk.setFont(QFont("Courier New", 7))
+        talk.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        self._lay.addWidget(talk)
+
+        plain = f"""
+            QPushButton {{ background: transparent; color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER}; border-radius: 3px; }}
+            QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+        """
+        if said:
+            wipe = QPushButton("DELETE PAST CONVERSATIONS")
+            wipe.setFixedHeight(26)
+            wipe.setFont(QFont("Courier New", 8))
+            wipe.setCursor(Qt.CursorShape.PointingHandCursor)
+            wipe.setStyleSheet(plain)
+            wipe.clicked.connect(lambda _=False, b=wipe: self._wipe_conversations(b))
+            self._lay.addWidget(wipe)
+
         close = QPushButton("CLOSE")
         close.setFixedHeight(30)
         close.setFont(QFont("Courier New", 9))
         close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setStyleSheet(f"""
-            QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px; }}
-            QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
-        """)
+        close.setStyleSheet(plain)
         close.clicked.connect(self.hide)
         self._lay.addWidget(close)
 
@@ -2360,6 +2379,16 @@ class MemoryOverlay(_HudOverlay):
         # hint is not final until then. Harmless when the first pass already
         # got it right: _settle is idempotent.
         QTimer.singleShot(0, lambda g=before: self._settle(g))
+
+    def _wipe_conversations(self, button):
+        """Cannot be undone, so the first click only asks."""
+        sure = "CLICK AGAIN TO DELETE FOR GOOD"
+        if button.text() != sure:
+            button.setText(sure)
+            return
+        from memory import store
+        store.clear_conversations()
+        QTimer.singleShot(0, self._rebuild)
 
     def _forget(self, category: str, key: str):
         from memory.memory_manager import forget
@@ -2996,6 +3025,7 @@ class MainWindow(QMainWindow):
         self.on_wake_toggle    = None   # callable: (enable: bool) -> str, set by ChaseLive
         self.on_wake_manual    = None   # callable: () -> None — manual sleep/wake
         self.on_push_to_talk   = None   # callable: (enable: bool) -> str scope
+        self.on_flag           = None   # callable: (key, value) -> None
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
         self._muted            = False
@@ -4307,6 +4337,10 @@ class MainWindow(QMainWindow):
 
         self._ptt_btn = _row(QPushButton())
         self._ptt_btn.clicked.connect(self._toggle_ptt)
+        self._flag_btns = {}
+        for key in self._FLAG_TEXT:
+            btn = self._flag_btns[key] = _row(QPushButton())
+            btn.clicked.connect(lambda _=False, k=key: self._toggle_flag(k))
         self._refresh_talk_btns()
 
         self._hud_btn = _row(QPushButton())
@@ -5109,8 +5143,26 @@ class MainWindow(QMainWindow):
             self._wake_btn.setStyleSheet(_off)
             self._wake_sleep_btn.hide()
 
+    _FLAG_TEXT = {
+        "name_only": ("👤  NAME ONLY",
+                      "On: CHASE ignores speech that does not say its name, except "
+                      "straight after it has answered you."),
+        "voice_interrupt": ("✋  TALK TO INTERRUPT",
+                            "On: start talking, or say stop, and CHASE goes quiet."),
+        "dictation": ("⌨  DICTATE [R CTRL]",
+                      "On: hold Right Ctrl in any app, speak, let go, and your words are typed there."),
+    }
+
+    def _toggle_flag(self, key: str):
+        from memory.config_manager import get_flag, save_flag
+        value = not get_flag(key)
+        save_flag(key, value)
+        if self.on_flag:
+            self.on_flag(key, value)
+        self._refresh_talk_btns()
+
     def _refresh_talk_btns(self):
-        """Repaint the push-to-talk row from the saved setting."""
+        """Repaint the push-to-talk row and the switches from the saved settings."""
         if not hasattr(self, "_ptt_btn"):
             return
         from core.hotkey import chord_label
@@ -5125,6 +5177,13 @@ class MainWindow(QMainWindow):
                 border: 1px solid {C.BORDER}; border-radius: 3px;
                 text-align: left; padding: 0 8px; }}
             QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}"""
+
+        from memory.config_manager import get_flag
+        for key, btn in self._flag_btns.items():
+            label, tip = self._FLAG_TEXT[key]
+            btn.setText(f"{label}: {'ON' if get_flag(key) else 'OFF'}")
+            btn.setStyleSheet(_on if get_flag(key) else _off)
+            btn.setToolTip(tip)
 
         ptt = get_push_to_talk_enabled()
         self._ptt_btn.setText(f"🎚  PUSH-TO-TALK: {chord_label()}" if ptt
@@ -5730,6 +5789,14 @@ class ChaseUI:
     @ptt_hold.setter
     def ptt_hold(self, cb):
         self._win.ptt_hold = cb
+
+    @property
+    def on_flag(self):
+        return self._win.on_flag
+
+    @on_flag.setter
+    def on_flag(self, cb):
+        self._win.on_flag = cb
 
     @property
     def on_push_to_talk(self):

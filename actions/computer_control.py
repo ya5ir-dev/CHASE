@@ -228,6 +228,31 @@ def _clipboard_get() -> str:
     return "(copied — pyperclip unavailable for read)"
 
 
+def _read_selection() -> str:
+    """The text highlighted in the focused window. The clipboard is put back."""
+    if not _PYPERCLIP:
+        return "pyperclip not available"
+    _require_pyautogui()
+    before = pyperclip.paste()
+    # A marker, because copying with nothing selected leaves the clipboard alone.
+    # shortcut: a copied picture is lost here, save every format if that matters
+    marker = f"chase-{time.time_ns()}"
+    pyperclip.copy(marker)
+    # Ctrl+Insert, not Ctrl+C, which would kill a program running in a terminal.
+    pyautogui.hotkey(*(("command", "c") if _get_os() == "mac" else ("ctrl", "insert")))
+    text = marker
+    for _ in range(10):
+        time.sleep(0.05)
+        text = pyperclip.paste()
+        if text != marker:
+            break
+    pyperclip.copy(before)
+    if text == marker or not text.strip():
+        return "No text is selected in the window in front."
+    more = f"\n(only the first 8000 of {len(text)} characters)" if len(text) > 8000 else ""
+    return f"The selected text:\n{text[:8000]}{more}"
+
+
 def _clipboard_paste(text: str) -> str:
     if _PYPERCLIP:
         pyperclip.copy(text)
@@ -387,6 +412,7 @@ def computer_control(
       press         — single key
       scroll        — scroll the wheel
       copy          — read clipboard
+      read_selection — read the text highlighted in the focused window
       paste         — write + paste clipboard
       screenshot    — capture screen (safe path only)
       wait          — sleep N seconds
@@ -454,6 +480,9 @@ def computer_control(
         if action == "copy":
             return _clipboard_get()
 
+        if action == "read_selection":
+            return _read_selection()
+
         if action == "paste":
             return _clipboard_paste(params.get("text", ""))
 
@@ -510,13 +539,18 @@ def computer_control(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "computer_control",
-    "description": "Direct computer control: type, click, hotkeys, scroll, move mouse, screenshots, find elements on screen.",
+    "description": (
+        "Direct computer control: read or replace the text the user has selected, type, click, "
+        "hotkeys, scroll, move mouse, screenshots, find elements on screen. "
+        "For 'explain/summarise/translate/rewrite this' about highlighted text: read_selection first; "
+        "to replace it, then paste with the new text."
+    ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | screen_find | screen_click | random_data | user_data"
+                "description": "read_selection | type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | screen_find | screen_click | random_data | user_data"
             },
             "text": {
                 "type": "STRING",

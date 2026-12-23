@@ -12,6 +12,7 @@ import threading
 import time
 import types
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -20,9 +21,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from actions import code_helper, desktop, file_controller, game_updater, open_app
+from actions import (code_helper, computer_settings, desktop, file_controller, game_updater,
+                     notes, open_app, reminder)
 from core import confirm, gemini, local_ai, undo
-from memory import config_manager, memory_manager
+from memory import config_manager, memory_manager, store
 
 
 class TempCase(unittest.TestCase):
@@ -325,6 +327,148 @@ class LocalAI(unittest.TestCase):
         d._voice, d._loud, d._last = [np.ones(512, np.float32)] * 9, 9, time.monotonic() - 1
         self.assertEqual(len(d.expire()), 9 * 512)
         self.assertIsNone(d.expire())
+
+
+class Lists(TempCase):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(store, "DB", self.tmp / "t.db")
+        p.start(); self.addCleanup(p.stop)
+
+    def test_list_round_trip_and_undo(self):
+        notes.notes({"action": "add", "list": "my Shopping list", "items": ["milk", "oat milk", "eggs"]})
+        self.assertEqual(notes.notes({"action": "show", "list": "shopping"}), "shopping: milk; oat milk; eggs")
+        self.assertEqual(notes.notes({"action": "remove", "items": "Milk"}), "Removed: milk.")
+        undo.undo_last()
+        self.assertIn("milk; oat milk; eggs", notes.notes({}))
+        notes.notes({"action": "clear", "list": "shopping"})
+        self.assertIn("empty", notes.notes({"list": "shopping"}))
+        undo.undo_last(); undo.undo_last()
+        self.assertEqual(store.get_items(), [])
+
+    def test_past_conversations_are_found_expire_and_can_be_wiped(self):
+        def at(days, *lines):
+            when = (datetime.now() - timedelta(days=days)).strftime(store._STAMP)
+            with store._open() as db, db:
+                db.executemany("INSERT INTO said VALUES (?,?,?)", [(when, w, x) for w, x in lines])
+        at(200, ("User", "ancient boiler"))
+        at(1, ("User", "the boilers need a service"), ("CHASE", "In September."), ("User", "thanks"))
+        store.log_turn("User", "what about the boiler")          # the question itself
+        found = store.search_conversations('boiler "OR (')       # punctuation is not a query
+        self.assertIn("need a service", found); self.assertIn("In September.", found)
+        self.assertNotIn("ancient", found); self.assertNotIn("what about", found)
+        day = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        self.assertIn("thanks", store.search_conversations(date=day))
+        self.assertEqual(store.search_conversations("", "yesterday"), "")
+        store.clear_conversations()
+        self.assertEqual(store.count_conversations(), 0)
+        self.assertNotIn(b"September", store.DB.read_bytes())
+
+
+class Reminders(TempCase):
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(reminder, "_scripts_dir", lambda: self.tmp),
+                  mock.patch.object(reminder.subprocess, "run",
+                                    return_value=types.SimpleNamespace(returncode=0))):
+            p.start(); self.addCleanup(p.stop)
+
+    def set(self, minutes, text):
+        return reminder.reminder({"in_minutes": minutes, "message": text})
+
+    def test_two_at_the_same_moment_are_both_kept(self):
+        when = datetime.now() + timedelta(days=1)
+        for text in ("call mom", 'say "hi" to Bob'):
+            reminder.reminder({"date": f"{when:%Y-%m-%d}", "time": "09:00", "message": text})
+        self.assertEqual({t for _, t, _ in reminder.pending()}, {"call mom", "say hi to Bob"})
+
+    def test_days_in_words(self):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None): return cls(2026, 12, 23, 17, 33)      # a Wednesday
+        with mock.patch.object(reminder, "datetime", Clock):
+            for day, clock, expect in (
+                    ("tonight", "21:00", "2026-12-23 21:00"), ("today", "18:00", "2026-12-23 18:00"),
+                    ("Tomorrow morning", "08:00", "2026-12-24 08:00"),
+                    ("the day after tomorrow", "08:00", "2026-12-25 08:00"),
+                    ("Friday", "12:00", "2026-12-25 12:00"), ("next monday", "09:00", "2026-12-28 09:00"),
+                    ("wednesday", "09:00", "2026-12-30 09:00"), ("wednesday", "20:00", "2026-12-23 20:00"),
+                    ("2027-01-31", "07:15", "2027-01-31 07:15")):
+                self.assertEqual(f"{reminder._due(day, clock):%Y-%m-%d %H:%M}", expect, day)
+            for day, clock in (("someday", "09:00"), ("today", "9 pm")):
+                self.assertRaises(ValueError, reminder._due, day, clock)
+
+    def test_length_and_bad_input(self):
+        self.set(1.5, "tea")
+        self.assertAlmostEqual((reminder.pending()[0][0] - datetime.now()).total_seconds(), 90, delta=3)
+        for bad in ({"in_minutes": "soon"}, {"in_minutes": -5}, {"message": "x"}, {"time": "09:00"},
+                    {"date": "2020-01-01", "time": "09:00"}, {"in_minutes": 1e18}):
+            reminder.reminder(bad)
+        self.assertEqual(len(reminder.pending()), 1)
+
+    def test_cancel_only_what_was_meant(self):
+        for m, t in ((10, "pasta timer"), (20, "call mom"), (30, "call dad")):
+            self.set(m, t)
+        cancel = lambda text="": reminder.reminder({"action": "cancel", "message": text})
+        for unclear in ("", "call", "the dentist"):
+            self.assertIn("Nothing was cancelled", cancel(unclear))
+        self.assertIn("pasta", cancel("the pasta timer"))
+        self.assertIn("mom", cancel("call mom"))
+        self.assertEqual([t for _, t, _ in reminder.pending()], ["call dad"])
+        self.assertIn("dad", cancel("reminder"))
+        self.assertIn("no reminders", reminder.reminder({"action": "list"}))
+
+
+class Talking(unittest.TestCase):
+    def test_echo_does_not_interrupt_but_a_person_does(self):
+        import main
+        said = "The robot stirred the soup and waited for it to boil."
+        for heard, name_only, expect in (
+                ("the robot stirred the soup", False, False), ("the robots third soup", False, False),
+                ("Stop.", False, True), ("robot stirred stop the soup", True, True),
+                ("Chase", True, True), ("what's the weather tomorrow", False, True),
+                ("waited for it to boil. What is the capital of France?", False, True),
+                ("what's the weather tomorrow", True, False), ("", False, False)):
+            self.assertEqual(bool(main._is_interruption(heard, said, {"chase"}, name_only)), expect, heard)
+        self.assertFalse(main._is_interruption("stop", "They could not stop.", {"chase"}, False))
+
+    def test_only_answers_to_its_name(self):
+        import main
+        me = types.SimpleNamespace(_flags={"name_only": True}, _names={"chase"}, _ptt_enabled=False,
+                                   _phone_active=False, _voice_cut=False, _last_spoke=-99.0,
+                                   _cut_said="A nine-second tea timer has been set.")
+        hears = lambda text: main.ChaseLive._for_me(me, text)
+        self.assertFalse(hears("What time is it?"))
+        self.assertTrue(hears("What time is it, Chase?"))
+        me._last_spoke = time.monotonic()
+        self.assertTrue(hears("And tomorrow?"))
+        for heard, answer in (("Okay, stop.", False), ("Stop. Stop. second tea timers", False),
+                              ("A 9-7-8.", False), ("Stop the music.", True), ("Who won?", True)):
+            me._voice_cut = True                            # the first words after a cut
+            self.assertEqual(hears(heard), answer, heard)
+        self.assertTrue(hears("Stop."))                     # later on it is a request again
+
+    def test_other_words_must_be_heard_twice_before_they_interrupt(self):
+        import main
+        me = main.ChaseLive.__new__(main.ChaseLive)
+        me.__dict__.update(_over=[(b"\0\0" * 1024, True)] * 5, _said="Here is the story.", _names={"chase"},
+                           _flags={"name_only": False}, _is_speaking=True, _over_maybe=False,
+                           _voice_cut=False, _loop=mock.MagicMock(), out_queue=mock.MagicMock(),
+                           interrupt=mock.MagicMock())
+        for heard, cuts in (("mumbled nonsense", 0), ("here is the story", 0), ("tell me tomorrow's weather", 0),
+                            ("tell me tomorrow's weather please", 1), ("stop", 2)):
+            with mock.patch.object(local_ai, "transcribe", return_value=heard):
+                me._check_over_reply()
+            self.assertEqual(me.interrupt.call_count, cuts, heard)
+
+    def test_plain_commands_skip_the_model_and_others_do_not(self):
+        for text, action in (("Chase, next song, please.", "next_track"), ("Volume up!", "volume_up"),
+                             ("Lock my computer", "lock_screen")):
+            args = local_ai.instant_command(text)["function"]["arguments"]
+            self.assertEqual(args, {"action": action})
+            self.assertIn(action, computer_settings.ACTION_MAP)
+        for text in ("turn it up to fifty", "do not lock my computer", "what is the next song", ""):
+            self.assertFalse(local_ai.instant_command(text))
 
 
 class Secrets(unittest.TestCase):

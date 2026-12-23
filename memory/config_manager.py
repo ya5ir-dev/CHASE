@@ -286,6 +286,22 @@ def _save_flag(key: str, value) -> None:
     write_json_atomic(CONFIG_FILE, data)
 
 
+# On/off switches in the CONTROLS panel, and what each starts as.
+FLAGS = {
+    "name_only":       False,     # ignore speech that does not say my name
+    "voice_interrupt": True,      # talking over a reply stops it
+    "dictation":       False,     # hold Right Ctrl to type by voice in any app
+}
+
+
+def get_flag(key: str) -> bool:
+    return bool(load_api_keys().get(key, FLAGS[key]))
+
+
+def save_flag(key: str, value: bool) -> None:
+    _patch_config(**{key: bool(value)})
+
+
 def get_brief_enabled() -> bool:
     return load_api_keys().get("morning_brief_enabled", True)
 
