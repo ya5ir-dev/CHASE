@@ -106,7 +106,7 @@ pynvml                       # system_monitor + the HUD's GPU meter (NVIDIA)
 
 # ── Optional: local wake word ("Hey Jarvis") ──────────────────────────────────
 # Deliberately NOT installed by default — it's opt-in. Enable it (and download
-# the tiny model) with one click from ⚙ → WAKE WORD in the app, or install it
+# the tiny model) with one click from Controls → Wake up in the app, or install it
 # yourself with:  pip install openwakeword
 #
 # macOS / Linux OS actions (volume, brightness, reminders) shell out to native

@@ -627,7 +627,7 @@ class ChaseLive:
         # handed to the device far faster than they play, so "now" ran the lips
         # ahead of the words and cut every schedule short. 0 = nothing playing.
         self._play_cursor          = 0.0
-        # Switches from the CONTROLS panel, kept here because the microphone
+        # Switches from the Controls menu, kept here because the microphone
         # callback needs them many times a second.
         self._flags                = {k: get_flag(k) for k in FLAGS}
         self._names                = {"chase", "jarvis"}
@@ -705,7 +705,7 @@ class ChaseLive:
             notify=lambda msg: self.ui.write_log(f"SYS: {msg}"),
         )
         self.ui.get_plugins = self._plugin_registry.list_for_ui
-        self.ui.get_plugin_settings = self._plugin_registry.settings_schemas  # ⚙ settings tab
+        self.ui.get_plugin_settings = self._plugin_registry.settings_schemas  # Settings menu
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
 
         # ── Wake word ────────────────────────────────────────────────────────

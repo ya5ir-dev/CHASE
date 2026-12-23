@@ -594,5 +594,40 @@ class Autopilot(unittest.TestCase):
         self.assertFalse(screen.click.called)
 
 
+class Window(unittest.TestCase):
+    def setUp(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import ui
+        self.ui, self.app = ui, ui.QApplication.instance() or ui.QApplication([])
+
+    def test_reads_log_lines(self):
+        parse = self.ui.LogWidget.parse
+        for line, expect in (("You: open Notepad: now", ("you", "open Notepad: now")), ("Max: Done.", ("ai", "Done.")),
+                             ("SYS: 🖱 1. click \"Save\"", ("sys", "1. click \"Save\"")),
+                             ("SYS: Interrupted", ("sys", "Interrupted")), ("ERR: no", ("err", "no")),
+                             ("[Computer] scroll", ("sys", "[Computer] scroll")), ("At 5:30 PM", ("sys", "At 5:30 PM"))):
+            self.assertEqual(parse(line, "Max"), expect)
+
+    def test_dial_draws_in_every_state_and_size(self):
+        hud = self.ui.HudCanvas("", "CHASE")
+        hud.set_gauge("Memory", 7.0, "700%")
+        self.assertEqual(hud._gauges["Memory"][1], 1.0)
+        hud.set_notes([("Network", "1 KB/s")])
+        hud.set_words("you", "hi")
+        hud.set_words("ai", "a long answer " * 40)
+        for size in ((300, 300), (820, 420), (1500, 950)):
+            hud.resize(*size)
+            for style in ("core", "face"):
+                hud.hud_style = style
+                for hud.state in ("LISTENING", "THINKING", "SPEAKING", "SOMETHING NEW"):
+                    for hud.muted in (False, True):
+                        hud._step()
+                        self.assertFalse(hud.grab().isNull())
+        hud.set_words("you", "next")
+        self.assertEqual(hud._words["ai"], "")
+        hud._tmr.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

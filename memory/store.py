@@ -1,7 +1,7 @@
 """Past conversations and the user's lists, in one SQLite file on this computer.
 
 Conversations are kept so "what did we say about the boiler?" has an answer in a
-later session. They are deleted after KEEP_DAYS, or at once from the MEMORY panel.
+later session. They are deleted after KEEP_DAYS, or at once from the Memory panel.
 """
 from __future__ import annotations
 

@@ -159,7 +159,7 @@ def get_hud_style() -> str:
 
     Taste, not capability — both render in the same software painter and cost
     about the same. Defaults to the head because that is what CHASE shipped
-    with; anyone who preferred the older look can switch back in ⚙ and the
+    with; anyone who preferred the older look can switch back under Controls and the
     choice survives a restart.
     """
     v = str(load_api_keys().get("hud_style", "face")).strip().lower()
@@ -286,7 +286,7 @@ def _save_flag(key: str, value) -> None:
     write_json_atomic(CONFIG_FILE, data)
 
 
-# On/off switches in the CONTROLS panel, and what each starts as.
+# On/off switches in the Controls menu, and what each starts as.
 FLAGS = {
     "name_only":       False,     # ignore speech that does not say my name
     "voice_interrupt": True,      # talking over a reply stops it
