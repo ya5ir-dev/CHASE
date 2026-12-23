@@ -2875,12 +2875,12 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(_display)
         self.setMinimumSize(_MIN_W, _MIN_H)
-        self.resize(_DEFAULT_W, _DEFAULT_H)
 
         screen = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(_DEFAULT_W, screen.width()), min(_DEFAULT_H, screen.height() - 40))   # 40: the title bar
         self.move(
-            (screen.width()  - _DEFAULT_W) // 2,
-            (screen.height() - _DEFAULT_H) // 2,
+            screen.left() + (screen.width() - self.width()) // 2,
+            screen.top() + (screen.height() - 40 - self.height()) // 2,
         )
 
         self.on_text_command   = None
