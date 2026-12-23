@@ -167,7 +167,7 @@ Task: {task}"""
         from core import gemini
         response = gemini.call(prompt, tier=gemini.SMART, timeout_ms=30_000)
         if response is None:
-            return "ERROR: every Gemini model on the ladder failed"
+            return "ERROR: the AI model did not answer"
         code = (response.text or "").strip()
         if code.startswith("```"):
             lines = code.split("\n")

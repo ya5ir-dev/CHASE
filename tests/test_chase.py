@@ -9,16 +9,19 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from actions import code_helper, desktop, file_controller, game_updater, open_app
-from core import confirm, undo
+from core import confirm, gemini, local_ai, undo
 from memory import config_manager, memory_manager
 
 
@@ -189,6 +192,139 @@ class Dashboard(unittest.TestCase):
                              or d._clients or d._pending_keys)
             self.assertEqual(ws.closed, 4001)
         asyncio.run(go())
+
+
+class LocalAI(unittest.TestCase):
+    """The session main.py talks to, with the model and voice replaced."""
+
+    def run_session(self, replies, script):
+        """`replies` are streamed answers, one per model call."""
+        sent = []
+
+        class Stream:
+            def __init__(self, parts): self.parts = parts
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def close(self): pass
+            def iter_lines(self):
+                for part in self.parts:
+                    yield json.dumps({"message": part})
+
+        def post(messages, stream=False, **kw):
+            if not stream:
+                return Stream([])
+            sent.append(json.loads(json.dumps(messages)))
+            return Stream(replies[len(sent) - 1])
+
+        async def go():
+            ai = local_ai.LocalAI()
+            tool = {"name": "t", "parameters": {"type": "OBJECT", "properties": {}}}
+            async with ai.connect({"system": "s", "tools": [tool], "voice": "Charon"}) as s:
+                return await asyncio.wait_for(script(s), 10), sent, ai.history
+
+        with mock.patch.multiple(local_ai, _post=post, SpeechDetector=mock.MagicMock(),
+                                 _get_whisper=mock.MagicMock(), transcribe=lambda a: "heard this",
+                                 synthesize=lambda text, voice: text.encode()):
+            return asyncio.run(go())
+
+    @staticmethod
+    async def turn(session):
+        said, spoken = [], []
+        async for e in session.receive():
+            if e.data:
+                spoken.append(e.data.decode())
+            if e.tool_call:
+                return said, spoken, e.tool_call.function_calls
+            if e.server_content and e.server_content.output_transcription:
+                said.append(e.server_content.output_transcription.text)
+            if e.server_content and e.server_content.turn_complete:
+                return said, spoken, None
+
+    def test_reply_is_spoken_in_order_and_remembered(self):
+        async def script(s):
+            await s.send_client_content({"parts": [{"text": "hi"}]})
+            return await self.turn(s)
+        (said, spoken, _), sent, history = self.run_session(
+            [[{"content": "**One** is 3.5. Tw"}, {"content": "o."}]], script)
+        self.assertEqual(said, ["One is 3.5.", "Two."])
+        self.assertEqual(spoken, said)
+        self.assertRegex(sent[0][1]["content"], r"^\[Now: \w+ \d{4}-\d\d-\d\d \d\d:\d\d\]\nhi$")
+        self.assertEqual(history[-1]["content"], "**One** is 3.5. Two.")
+
+    def test_tool_result_and_picture_reach_the_model_once(self):
+        call = {"function": {"name": "t", "arguments": {"a": 1}}}
+
+        async def script(s):
+            await s.send_client_content({"parts": [{"text": "look"}]})
+            _, _, calls = await self.turn(s)
+            self.assertEqual((calls[0].name, calls[0].args), ("t", {"a": 1}))
+            await s.send_tool_response([types.SimpleNamespace(
+                name="t", response={"result": "[VISION_ACTIVE] captured"})])
+            await s.send_client_content({"parts": [
+                {"inline_data": {"mime_type": "image/png", "data": "aGk="}}, {"text": "what?"}]})
+            return await self.turn(s)
+        (said, _, _), sent, history = self.run_session(
+            [[{"content": "", "tool_calls": [call]}], [{"content": "A cat."}]], script)
+        self.assertEqual(said, ["A cat."])
+        self.assertEqual(len(sent), 2)               # no guess before the picture arrived
+        self.assertEqual(sent[1][-1]["images"], ["aGk="])
+        self.assertFalse(any("images" in m for m in history))
+
+    def test_interrupting_ends_the_turn_and_not_the_next_one(self):
+        async def script(s):
+            real = s._speak
+            def speak_then_stop(sentences):
+                s.cancel()
+                real(sentences)
+            s._speak = speak_then_stop
+            await s.send_client_content({"parts": [{"text": "story"}]})
+            first = await self.turn(s)
+            s._speak = real
+            await s.send_client_content({"parts": [{"text": "again"}]})
+            return first, await self.turn(s)
+        (first, second), _, _ = self.run_session(
+            [[{"content": "Once. Upon. A time."}], [{"content": "Fine."}]], script)
+        self.assertEqual(first[1], [])
+        self.assertEqual(second[1], ["Fine."])
+
+    def test_a_failure_is_reported_instead_of_hanging(self):
+        async def script(s):
+            await s.send_client_content({"parts": [{"text": "hi"}]})
+            return await self.turn(s)
+        with self.assertRaisesRegex(Exception, "list index"):
+            self.run_session([], script)
+
+    def test_cut_off_answer_is_an_error_not_a_result(self):
+        reply = mock.MagicMock()
+        reply.json.return_value = {"done_reason": "length", "message": {"content": "half"}}
+        with mock.patch.object(local_ai, "_post", return_value=reply), \
+             mock.patch.object(local_ai, "enabled", return_value=True):
+            self.assertIsNone(gemini.call("write a file"))
+
+    def test_local_mode_never_contacts_google(self):
+        with mock.patch.object(config_manager, "load_api_keys", return_value={"gemini_api_key": "k"}), \
+             mock.patch.object(gemini, "client") as client, \
+             mock.patch.object(gemini, "_live_call") as live, \
+             mock.patch.object(local_ai, "ask", side_effect=RuntimeError("down")):
+            for tier in (gemini.FAST, gemini.SMART, gemini.SEARCH):
+                self.assertIsNone(gemini.call("x", tier=tier))
+            client.assert_not_called(); live.assert_not_called()
+
+    def test_old_conversation_is_dropped_at_a_user_message(self):
+        s = local_ai.LocalSession(local_ai.LocalAI(), {"system": "", "tools": [], "voice": ""})
+        s._history += [{"role": r} for r in ("user", "assistant", "tool", "assistant") * 4]
+        s._trim()
+        self.assertEqual(len(s._history), 8)
+        self.assertEqual(s._history[0]["role"], "user")
+
+    def test_detector_ignores_noise_and_ends_when_the_mic_stops(self):
+        d = local_ai.SpeechDetector(silence_ms=100)
+        rng = np.random.default_rng(0)
+        for _ in range(30):
+            self.assertIsNone(d.feed((rng.standard_normal(1024) * 60).astype(np.int16).tobytes()))
+        d._voice, d._loud, d._last = [np.ones(512, np.float32)] * 9, 9, time.monotonic() - 1
+        self.assertEqual(len(d.expire()), 9 * 512)
+        self.assertIsNone(d.expire())
 
 
 class Secrets(unittest.TestCase):

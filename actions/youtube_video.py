@@ -189,7 +189,7 @@ def _summarize_with_gemini(transcript: str, video_url: str) -> str:
         )
     )
     if response is None:
-        return "I couldn't reach Gemini to summarise that transcript, sir."
+        return "I couldn't reach the AI model to summarise that transcript, sir."
     return (response.text or "").strip()
 
 

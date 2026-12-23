@@ -5548,9 +5548,14 @@ class MainWindow(QMainWindow):
         self.hud.speaking = (state == "SPEAKING")
 
     def _check_config(self) -> bool:
-        if not API_FILE.exists(): return False
         try:
-            d = json.loads(API_FILE.read_text(encoding="utf-8"))
+            from memory.config_manager import _patch_config, get_ai_provider
+            d = _read_full_config()
+            if get_ai_provider() == "local":        # nothing to ask the user for
+                if not d.get("os_system"):
+                    _patch_config(os_system={"darwin": "mac", "windows": "windows"}.get(
+                        _OS.lower(), "linux"))
+                return True
             return bool(d.get("gemini_api_key")) and bool(d.get("os_system"))
         except Exception:
             return False

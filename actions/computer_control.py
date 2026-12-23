@@ -311,13 +311,7 @@ def _focus_window(title: str) -> str:
     return f"focus_window: unknown OS '{os_name}'"
 
 def _screen_find(description: str) -> tuple[int, int] | None:
-    api_key = _get_api_key()
-    if not api_key:
-        print("[ComputerControl] ⚠️ No API key for screen_find")
-        return None
-
     try:
-        from google import genai
         from google.genai import types as gtypes
 
         _require_pyautogui()
@@ -328,9 +322,8 @@ def _screen_find(description: str) -> tuple[int, int] | None:
         image_bytes = buf.getvalue()
 
         prompt = (
-            f"This is a screenshot of a {w}×{h} pixel screen. "
             f"Locate the UI element described as: '{description}'. "
-            f"Reply with ONLY the center coordinates as: x,y "
+            f"Reply with ONLY its center as x,y on a scale from 0 to 1000 for both axes. "
             f"If the element is not visible, reply: NOT_FOUND"
         )
 
@@ -348,7 +341,8 @@ def _screen_find(description: str) -> tuple[int, int] | None:
 
         match = re.search(r"(\d+)\s*,\s*(\d+)", text)
         if match:
-            return int(match.group(1)), int(match.group(2))
+            x, y = (min(1000, int(v)) / 1000 for v in match.groups())
+            return round(x * (w - 1)), round(y * (h - 1))
 
     except Exception as e:
         print(f"[ComputerControl] ⚠️ screen_find failed: {e}")

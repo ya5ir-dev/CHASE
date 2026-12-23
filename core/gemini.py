@@ -474,6 +474,19 @@ def call(contents, tier: str = FAST, config=None,
     a silent None during a session nobody can debug is how the original problem
     stayed hidden.
     """
+    from core import local_ai
+    if local_ai.enabled():
+        if tier == SEARCH:
+            return None         # no Google search here; web_search uses its own
+        system = (config.get("system_instruction") if isinstance(config, dict)
+                  else getattr(config, "system_instruction", None)) or ""
+        try:
+            # At least two minutes: these deadlines were set for a data centre.
+            return _Reply(local_ai.ask(contents, str(system), max(120, timeout_ms / 1000)))
+        except Exception as e:
+            print(f"[LocalAI] {type(e).__name__}: {str(e)[:200]}")
+            return None
+
     # `tier` is normally FAST or SMART. Anything else is taken to be an explicit
     # model name — screen_agent lets the user pick one in its settings — and it
     # is tried first, with the reasoning ladder behind it. So a user's choice is

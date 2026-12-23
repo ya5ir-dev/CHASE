@@ -16,6 +16,9 @@ _quota_lock          = threading.Lock()
 
 
 def _gemini_available() -> bool:
+    from core import local_ai
+    if local_ai.enabled():
+        return False
     with _quota_lock:
         return time.monotonic() >= _quota_blocked_until
 

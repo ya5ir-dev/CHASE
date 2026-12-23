@@ -74,6 +74,7 @@ from memory.config_manager     import (
     get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
 )
 from core                     import gemini as _gemini
+from core                     import local_ai
 from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
@@ -480,7 +481,6 @@ TOOL_DECLARATIONS = [
             "Call this whenever the user says undo, revert, take it back, put it "
             "back, cancel that, or tells you that you did the wrong thing, in ANY "
             "language. "
-            "Use action='list' when they ask what can be undone. "
             "This only covers your own actions — it is not the Ctrl+Z of whatever "
             "application is on screen (that is computer_settings with action 'undo')."
         ),
@@ -489,13 +489,26 @@ TOOL_DECLARATIONS = [
             "properties": {
                 "action": {
                     "type": "STRING",
-                    "description": "undo (default) — reverse the last change | list — show what can be undone",
+                    "description": "Leave this out to reverse the last change. 'list' reverses nothing: only for 'what can you undo?'",
                 },
             },
             "required": [],
         },
     },
 ]
+
+def _quit_now() -> None:
+    """End the process at once. On Windows os._exit still runs every library's
+    unload code, and with the window open that hangs and leaves CHASE running."""
+    import ctypes
+    import os
+    sys.stdout.flush()
+    if sys.platform == "win32":
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.TerminateProcess(ctypes.c_void_p(k.GetCurrentProcess()), 0)
+    os._exit(0)
+
 
 class _ReconnectSignal(Exception):
     """Raised inside the session TaskGroup to force a clean, voluntary reconnect
@@ -552,6 +565,7 @@ class ChaseLive:
         self._vision_last_time     = 0.0     # monotonic time of last screen_process call (cooldown guard)
         self._vision_busy          = False   # True while a vision capture/inject cycle is in flight
         self._interrupted          = False   # True while draining audio after user interrupt
+        self._turn_open            = False   # True from a turn's first event to its last
         # Transcript-driven mouth shapes for the avatar. Fed from the receive
         # loop as words arrive, drained by the playback loop against the audio.
         self._visemes              = VisemeStream()
@@ -599,6 +613,7 @@ class ChaseLive:
         # conversation that never ends never produces a summary, and the
         # "yesterday we talked about…" line silently disappears.
         self._resume_handle: str | None = None
+        self._local = local_ai.LocalAI() if local_ai.enabled() else None
         self._turn_done_event: asyncio.Event | None = None
         self._dashboard     = None
         self._briefing_sent    = False          # morning briefing fires once per process
@@ -800,7 +815,7 @@ class ChaseLive:
         is that it restores the voice with it — which would make the picker
         appear to do nothing. Losing context here is acceptable because changing
         voice is a deliberate, rare act; losing it on a dropped packet was not."""
-        self.request_reconnect(keep_context=False, reason="new voice")
+        self.request_reconnect(keep_context=self._local is not None, reason="new voice")
 
     def _on_audio_device_change(self):
         """Microphone or speaker changed. Both streams are opened inside the
@@ -924,7 +939,11 @@ class ChaseLive:
 
     def interrupt(self) -> None:
         """Stop CHASE mid-speech: drain queued audio and open mic immediately."""
-        self._interrupted = True
+        # Only an unfinished turn has anything left to discard. Setting this after
+        # the last event (speech outlasts it) used to swallow the NEXT reply.
+        self._interrupted = self._turn_open
+        if self._local and self.session:
+            self.session.cancel()
         q = self.audio_in_queue
         if q:
             drained = 0
@@ -960,7 +979,7 @@ class ChaseLive:
         self.ui.write_log(f"ERR: {tool_name} — {short}")
         self.speak(f"Sir, {tool_name} encountered an error. {short}")
 
-    def _build_config(self) -> types.LiveConnectConfig:
+    def _build_config(self) -> types.LiveConnectConfig | dict:
         from datetime import datetime
 
         # Load customization from config
@@ -1027,6 +1046,13 @@ class ChaseLive:
         if mem_str:
             parts.append(mem_str)
         parts.append(sys_prompt)
+
+        if self._local:
+            parts[0] = ("Each user message starts with [Now: ...], the current local time in "
+                        "24-hour form. Work out reminder times from it. Never read it aloud.\n\n")
+            turn = get_turn_tuning()
+            return {"system": "\n".join(parts), "tools": _all_decls, "voice": get_voice(),
+                    "silence_ms": turn["silence_ms"] if turn["enabled"] else 650}
 
         cfg = dict(
             response_modalities=["AUDIO"],
@@ -1227,19 +1253,21 @@ class ChaseLive:
 
             elif name == "shutdown_chase":
                 self.ui.write_log("SYS: Shutdown requested.")
+                result = "Closing now. Say one brief, natural goodbye."
+
                 async def _do_shutdown():
-                    await self._save_session_summary()
-                    if self.session:
-                        try:
-                            await self.session.send_client_content(
-                                turns={"role": "user", "parts": [{"text": "Say a brief natural goodbye to the user."}]},
-                                turn_complete=True,
-                            )
-                        except Exception:
-                            pass
-                    await asyncio.sleep(1.5)
-                    import os as _os
-                    _os._exit(0)
+                    # Let the goodbye be heard: wait for it to start, then to end.
+                    spoke = False
+                    for _ in range(120):
+                        await asyncio.sleep(0.1)
+                        if self._is_speaking:
+                            spoke = True
+                        elif spoke:
+                            break
+                    try:
+                        await asyncio.wait_for(self._save_session_summary(), 20)
+                    finally:
+                        _quit_now()
                 asyncio.create_task(_do_shutdown())
 
             elif self._action_registry.has(name):
@@ -1493,6 +1521,9 @@ class ChaseLive:
                                 print("[CHASE] 🔗 Session resumption armed")
                             self._resume_handle = _sru.new_handle
 
+                    if response.data or response.server_content or response.tool_call:
+                        self._turn_open = True
+
                     if response.data:
                         if self._interrupted:
                             pass  # discard: interrupted
@@ -1533,6 +1564,7 @@ class ChaseLive:
                                 self._last_user_speech = time.monotonic()
 
                         if sc.turn_complete:
+                            self._turn_open = False
                             if self._turn_done_event:
                                 self._turn_done_event.set()
 
@@ -2103,9 +2135,10 @@ class ChaseLive:
                 # off a quota limit is skipped; the name is published back to
                 # LIVE_MODEL so plugins follow whatever is actually in use.
                 global LIVE_MODEL
-                LIVE_MODEL = _gemini.live_model()
-                live_model = LIVE_MODEL
-                print(f"[CHASE] Live model: {live_model}")
+                live_model = local_ai.MODEL if self._local else _gemini.live_model()
+                if not self._local:
+                    LIVE_MODEL = live_model
+                print(f"[CHASE] Model: {live_model}")
 
                 _resumed_with = self._resume_handle is not None
                 config = self._build_config()
@@ -2113,13 +2146,18 @@ class ChaseLive:
                 # Fresh client on every reconnect — avoids stale HTTP session state
                 # v1alpha carries proactive audio; if it gets rejected we fall
                 # back to v1beta.
-                client = genai.Client(
-                    api_key=_get_api_key(),
-                    http_options={"api_version": "v1alpha" if self._enhanced_live else "v1beta"}
-                )
+                if self._local:
+                    self.ui.write_log("SYS: Loading the AI on this computer...")
+                    connection = self._local.connect(config)
+                else:
+                    client = genai.Client(
+                        api_key=_get_api_key(),
+                        http_options={"api_version": "v1alpha" if self._enhanced_live else "v1beta"}
+                    )
+                    connection = client.aio.live.connect(model=live_model, config=config)
 
                 async with (
-                    client.aio.live.connect(model=live_model, config=config) as session,
+                    connection as session,
                     asyncio.TaskGroup() as tg,
                 ):
                     self.session          = session
@@ -2134,6 +2172,7 @@ class ChaseLive:
                     self._vision_busy          = False
                     self._vision_last_time     = 0.0
                     self._interrupted          = False
+                    self._turn_open            = False
 
                     print("[CHASE] Connected.")
                     if _resumed_with:
@@ -2196,6 +2235,16 @@ class ChaseLive:
                         # handle so the next connect really does start empty.
                         self._resume_handle = None
                     self._conn_backoff = 0
+                    continue
+
+                if self._local:
+                    errs = list(e.exceptions) if isinstance(e, BaseExceptionGroup) else [e]
+                    print(f"[CHASE] Local AI stopped: {errs}")
+                    traceback.print_exc()
+                    self.ui.write_log(f"ERR: Local AI — {str(errs[0])[:200]}")
+                    self.set_speaking(False)
+                    self.ui.set_state("SLEEPING")
+                    await asyncio.sleep(5)
                     continue
 
                 # A resumption handle the server will not accept — expired, or
@@ -2321,6 +2370,7 @@ def main():
 
     threading.Thread(target=runner, daemon=True).start()
     ui.root.mainloop()
+    _quit_now()
 
 if __name__ == "__main__":
     main()

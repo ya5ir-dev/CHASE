@@ -55,3 +55,6 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+
+# downloaded voice files
+/models/

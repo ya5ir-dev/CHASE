@@ -7,11 +7,26 @@ CHASE is a modified version of [Mark LV](https://github.com/FatihMakes/Mark-LV) 
 ## Quick start
 
 ```bash
-python setup.py        # installs what your OS needs
+python setup.py              # installs what your OS needs
+ollama pull qwen3.5:4b       # the AI model, about 3.3 GB; skip if you have it
 python main.py
 ```
 
-Needs Python 3.11 or newer, a microphone and speakers. On first launch, paste a Gemini API key when asked.
+Needs Python 3.11 or newer, [Ollama](https://ollama.com), a microphone and speakers. A graphics card with 6 GB of memory or more keeps replies quick. There is no API key and no usage limit.
+
+## The AI
+
+Everything runs on your computer:
+
+| Job | Runs on |
+|---|---|
+| Thinking, seeing, using tools | `qwen3.5:4b` in Ollama |
+| Hearing (English) | Whisper `base.en` |
+| Speaking | Kokoro |
+
+Speech files already on the computer are reused, and missing ones are downloaded once. If Ollama does not list the model, for example because its folder was moved to another drive, CHASE starts its own private copy and closes it on exit.
+
+To use Google's Gemini instead, add `"ai_provider": "gemini"` and your `gemini_api_key` to `config/api_keys.json`. CHASE never switches to it by itself.
 
 ## What it can do
 
@@ -41,7 +56,7 @@ The optional wake phrase is still **"Hey Jarvis"**, because that is the phrase t
 | `ui.py` | The desktop window |
 | `actions/` | Built-in skills, one file each |
 | `plugins/` | Your own skills |
-| `core/` | Model calls, undo, confirmations, avatar, wake word |
+| `core/` | The local AI (`local_ai.py`), undo, confirmations, avatar, wake word |
 | `memory/` | Memory and settings storage |
 | `dashboard/` | The phone page and its server |
 | `tests/` | Run with `python -m unittest discover tests` |
@@ -50,15 +65,15 @@ The optional wake phrase is still **"Hey Jarvis"**, because that is the phrase t
 
 | What | Where |
 |---|---|
-| API key and settings | `config/api_keys.json` (plain text, so treat it like a password) |
+| Settings, and the Gemini key if you use one | `config/api_keys.json` (plain text, so treat it like a password) |
 | Phone connection certificate | `config/certs/` |
 | What CHASE remembers | `memory/long_term.json` |
 
-Git ignores all three. While a session is open, your voice is streamed to Google's Gemini API.
+Git ignores all three. Your voice, screen and conversations stay on this computer. Web searches, weather, flights and similar requests still go to the internet. If you switch to Gemini, your voice is streamed to Google.
 
 ## Credits and licence
 
-Original project: **Mark LV** by FatihMakes ([GitHub](https://github.com/FatihMakes/Mark-LV), [YouTube](https://www.youtube.com/@FatihMakes)). CHASE renames it and changes its file handling, memory storage, network access and confirmations.
+Original project: **Mark LV** by FatihMakes ([GitHub](https://github.com/FatihMakes/Mark-LV), [YouTube](https://www.youtube.com/@FatihMakes)). CHASE renames it, runs the AI locally, and changes its file handling, memory storage, network access and confirmations.
 
 Licensed under [Creative Commons BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/): personal and non-commercial use only, with credit. See `LICENSE`.
 

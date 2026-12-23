@@ -61,6 +61,12 @@ def load_api_keys() -> dict:
 def get_gemini_key() -> str | None:
     return load_api_keys().get("gemini_api_key")
 
+def get_ai_provider() -> str:
+    """'local' runs everything on this computer. 'gemini' uses Google's API and
+    the key; it is only ever used when chosen, never as a fallback."""
+    v = str(load_api_keys().get("ai_provider", "local")).strip().lower()
+    return "gemini" if v == "gemini" else "local"
+
 def is_configured() -> bool:
     key = get_gemini_key()
     return bool(key and len(key) > 15)
