@@ -437,6 +437,7 @@ class Talking(unittest.TestCase):
         import main
         me = types.SimpleNamespace(_flags={"name_only": True}, _names={"chase"}, _ptt_enabled=False,
                                    _phone_active=False, _voice_cut=False, _last_spoke=-99.0, _just_called=False,
+                                   _turn_open=False, interrupt=mock.MagicMock(),
                                    _stops_autopilot=lambda words: False,
                                    _cut_said="A nine-second tea timer has been set.")
         hears = lambda text: bool(main.ChaseLive._for_me(me, text))
@@ -449,19 +450,77 @@ class Talking(unittest.TestCase):
             me._voice_cut = True                            # the first words after a cut
             self.assertEqual(hears(heard), answer, heard)
         self.assertTrue(hears("Stop."))                     # later on it is a request again
+        me._turn_open = True                                # ... but not while it is thinking
+        self.assertFalse(hears("Stop."))
+        me.interrupt.assert_called_once()
 
-    def test_other_words_must_be_heard_twice_before_they_interrupt(self):
+    def test_what_is_heard_over_a_reply_in_a_clean_microphone(self):
         import main
-        me = main.ChaseLive.__new__(main.ChaseLive)
-        me.__dict__.update(_over=[(b"\0\0" * 1024, True)] * 5, _said="Here is the story.", _names={"chase"},
-                           _flags={"name_only": False}, _is_speaking=True, _over_maybe=False,
-                           _voice_cut=False, _loop=mock.MagicMock(), out_queue=mock.MagicMock(),
-                           interrupt=mock.MagicMock())
-        for heard, cuts in (("mumbled nonsense", 0), ("here is the story", 0), ("tell me tomorrow's weather", 0),
-                            ("tell me tomorrow's weather please", 1), ("stop", 2)):
-            with mock.patch.object(local_ai, "transcribe", return_value=heard):
-                me._check_over_reply()
-            self.assertEqual(me.interrupt.call_count, cuts, heard)
+        said = "The robot stirred the soup and waited for it to boil."
+        for heard, name_only, expect in (("Stop.", False, "yes"), ("No.", False, "yes"), ("Wait, what?", True, "yes"),
+                                         ("Mm-hmm, yeah.", False, ""), ("you", False, ""), ("", False, ""),
+                                         ("What about tomorrow?", True, ""), ("Why the robot?", False, "yes"),
+                                         ("the robot stirred the soup", False, "echo")):
+            self.assertEqual(main._over_verdict(heard, said, {"chase"}, name_only, True), expect, heard)
+
+    def test_pauses_at_once_then_stops_or_carries_on(self):
+        from core import barge_in
+
+        class Detector:                         # b"v" is a block of voice, b"-" is none
+            voiced, talking = 0.0, False
+            def reset(self): self.voiced, self.talking = 0.0, False
+            def so_far(self, seconds): return np.zeros(9)
+            def feed(self, block):
+                if block == b"v":
+                    self.voiced, self.talking = self.voiced + 0.064, True
+                elif self.talking:
+                    self.reset()
+                    return np.zeros(9)
+
+        def run(blocks, *verdicts):
+            did, answers = [], iter(verdicts)
+            b = barge_in.BargeIn(lambda heard, clean: next(answers, ""),
+                                 lambda on: did.append("pause" if on else "go on"),
+                                 lambda: did.append(b"".join(b.take())))
+            with mock.patch.object(barge_in.local_ai, "SpeechDetector", return_value=Detector()), \
+                 mock.patch.object(barge_in, "quick_ear", return_value=lambda sound: ""):
+                for c in blocks:
+                    b.feed(c.encode())
+                end = time.monotonic() + 5
+                while not b._queue.empty() and time.monotonic() < end:
+                    time.sleep(0.01)
+                time.sleep(0.05)
+            return did
+        quiet = "-" * barge_in._PROOF
+        stopped = run(quiet + "v" * 6, "yes")
+        self.assertEqual((stopped[0], stopped[1][-6:]), ("pause", b"v" * 6))
+        self.assertEqual(run(quiet + "vvvv--", ""), ["pause", "go on"])         # a cough
+        self.assertEqual(run("v" * 6, "maybe"), [])                             # not known to be clean
+        self.assertEqual(run("v" * 14, "maybe", "maybe"), [b"v" * 14])
+        self.assertEqual(run(quiet + "v" * 6, "echo"), ["pause", "go on"])
+
+    def test_words_said_while_it_thinks_change_the_answer(self):
+        async def go():
+            cut = mock.MagicMock()
+            s = local_ai.LocalSession(local_ai.LocalAI(), {"system": "", "tools": [], "voice": "", "interrupt": cut})
+            s._in, s._out, s._loop, seen = asyncio.Queue(), asyncio.Queue(), asyncio.get_running_loop(), []
+
+            def think():
+                seen.append([m["content"].split("\n")[-1] for m in s._history if m["role"] == "user"])
+                while len(seen) == 1 and not s._cancel.wait(5):
+                    pass
+                return "", [], 0
+            words = {1: "open Paint", 2: "", 3: "no, Notepad"}
+            with mock.patch.object(s, "_generate", think), \
+                 mock.patch.object(local_ai, "transcribe", lambda a: words[len(a)]):
+                job = asyncio.create_task(s._converse())
+                for n in words:                 # the second is only a noise
+                    s._heard(np.zeros(n))
+                    await asyncio.sleep(0.2)
+                    self.assertEqual(cut.call_count, n == 3)
+                job.cancel()
+            return seen
+        self.assertEqual(asyncio.run(go()), [["open Paint"], ["open Paint", "no, Notepad"]])
 
     def test_plain_commands_skip_the_model_and_others_do_not(self):
         for text, action in (("Chase, next song, please.", "next_track"), ("Volume up!", "volume_up"),
@@ -543,6 +602,14 @@ class Autopilot(unittest.TestCase):
         self.assertEqual((said, screen.click.called, screen.key.call_args[0]), (["Done: found"], False, ("enter",)))
         said, _ = self.drive([("done", 0, "one"), ("done", 0, "two")], then=["second job"])
         self.assertEqual(said, ["Done: two"])
+        from actions import autopilot as ap
+        def redirect(run, screen):              # while the second step is being chosen
+            if len(run.done) == 1 and "CHANGED" not in run.goal:
+                self.assertIn("goal", ap.status())
+                self.assertIn("Changed course", ap.autopilot({"action": "change", "goal": "the blue one"}))
+        said, screen = self.drive([("click", 1, ""), ("click", 2, "sent by mistake"), ("key", 0, "tab"),
+                                   ("done", 0, ""), ("done", 0, "blue")], during=redirect)
+        self.assertEqual((said, screen.click.call_count, ap.status()), (["Done: blue"], 1, ""))
         same = lambda *_: [__import__("actions.autopilot", fromlist=["Control"]).Control("button", "Next")]
         said, screen = self.drive([("click", 1, "")] * 9, reads=same)
         self.assertEqual((said[0][:9], screen.click.call_count), ("I'm stuck", 3))

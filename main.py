@@ -41,7 +41,6 @@ import time
 import json
 import sys
 import traceback
-from collections import deque
 from datetime import datetime
 from difflib import get_close_matches
 from pathlib import Path
@@ -86,6 +85,7 @@ from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
 from core.action_loader        import discover_actions
+from core.barge_in             import BargeIn
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
 from core.wake_word            import WakeListener, split_call
@@ -353,6 +353,23 @@ def _is_interruption(heard: str, said: str, names: set, name_only: bool) -> str:
         return "yes"
     words, new = _new_words(heard, said)
     return "maybe" if not name_only and len(new) >= 2 and len(new) * 2 >= len(words) else ""
+
+
+_NODS = {"okay", "ok", "yeah", "yes", "yep", "mhm", "mm", "hmm", "hm", "uh", "huh", "um", "ah", "oh",
+         "wow", "right", "and", "then", "so", "you"}         # "you" is what silence and coughs are heard as
+
+
+def _over_verdict(heard: str, said: str, names: set, name_only: bool, clean: bool) -> str:
+    """What to do about words heard while CHASE talks; see core/barge_in.py."""
+    if not clean:
+        return _is_interruption(heard, said, names, name_only)
+    words = set(re.findall(r"[a-z']+", heard.lower()))
+    if words & (_STOP_WORDS | names):
+        return "yes"
+    telling, new = _new_words(heard, said)
+    if len(telling) >= 3 and len(new) * 2 < len(telling):
+        return "echo"                   # the microphone has begun to hear CHASE
+    return "yes" if words - _NODS and not name_only else ""
 
 
 def _clean_transcript(text: str) -> str:    
@@ -632,11 +649,13 @@ class ChaseLive:
         self._asst_name            = "CHASE"        # both are set again on connecting
         self._last_spoke           = 0.0     # when CHASE last finished talking
         self._said                 = ""      # words of the reply being spoken
-        # Voice interruption: recent microphone blocks, and which held a voice.
-        self._over                 = deque(maxlen=94)    # ~6 s of (block, is_voice)
-        self._over_busy            = False
-        self._over_maybe           = False   # the last check heard new words too
-        self._over_next            = 0.0     # not before this time
+        # Talking over CHASE (core/barge_in.py).
+        self._over      = BargeIn(self._judge_over, self._hold_reply, self._cut_in)
+        self._told_stop = False         # the words that stopped it were "stop"
+        self._over_lock = threading.Lock()
+        self._cuts      = 0
+        self._over_fed  = False         # it has been listening to the current reply
+        self._held      = False         # paused while it finds out who is talking
         self._voice_cut            = False   # a voice stopped a reply; nothing heard since
         self._cut_said             = ""      # what that reply had been saying
         # Dictation: a list while the key is held, else None.
@@ -765,7 +784,9 @@ class ChaseLive:
 
     def _done_talking(self) -> bool:
         """Has the conversation been over for long enough to go back to sleep?"""
-        if self._is_speaking or self._turn_open or getattr(self.session, "busy", False):
+        # While it works in an app it can be told "no, the other one" at any time.
+        if (self._is_speaking or self._turn_open or getattr(self.session, "busy", False)
+                or autopilot.running()):
             return False
         return time.monotonic() - max(self._last_user_speech, self._last_spoke) > FOLLOW_UP
 
@@ -901,9 +922,6 @@ class ChaseLive:
         if was and not value:
             self._last_spoke = time.monotonic()
         if value:
-            if not was:
-                self._over.clear()
-                self._over_maybe = False
             self._tail_until = 0.0
         else:
             # Hold the guard open across the device's own output latency plus a
@@ -912,6 +930,7 @@ class ChaseLive:
             # still works. Only our own echo is dropped.
             self._tail_until = time.monotonic() + self._out_latency + _TAIL_MARGIN
         if not value:
+            self._held = False
             # The echo history is deliberately NOT cleared here: the tail above
             # still needs it to recognise our own voice. It is dropped when the
             # tail expires. What the guard learned about the room always stays.
@@ -973,6 +992,9 @@ class ChaseLive:
         cut, self._voice_cut = self._voice_cut, False
         if cut and not set(_new_words(heard, self._cut_said)[1]) - _STOP_WORDS - self._names - _FILLER:
             return ""                   # only "stop", or the tail of its own voice
+        if self._turn_open and words & _STOP_WORDS and not words - _STOP_WORDS - self._names - _FILLER:
+            self.interrupt()            # "stop" while it is still thinking
+            return ""
         if not self._flags["name_only"] or self._ptt_enabled or self._phone_active:
             return heard                # empty after a bare "Hey Chase"
         # Straight after a reply is a follow-up, and needs no name.
@@ -1007,39 +1029,35 @@ class ChaseLive:
         except Exception as e:
             self.ui.write_log(f"ERR: Dictation failed — {str(e)[:120]}")
 
-    def _listen_over_reply(self, block: bytes, voice: bool) -> None:
-        """CHASE is talking. Called from the microphone thread for each block."""
-        self._over.append((block, voice))
-        # 3 of the last 20 (~1.3 s): a low bar, since a wrong guess costs only a
-        # look at the words, and on loud speakers a real voice clears no higher one.
-        if (sum(v for _, v in list(self._over)[-20:]) >= 3 and not self._over_busy
-                and time.monotonic() > self._over_next):
-            self._over_busy = True
-            threading.Thread(target=self._check_over_reply, daemon=True).start()
+    def _judge_over(self, heard: str, clean: bool) -> str:
+        self._told_stop = bool(set(re.findall(r"[a-z']+", heard.lower())) & _STOP_WORDS)
+        return _over_verdict(heard, self._said, self._names, self._flags["name_only"], clean)
 
-    def _check_over_reply(self) -> None:
-        try:
-            # All ~6 s, echo included: cut close to the voice, the words are lost.
-            pcm    = np.frombuffer(b"".join(b for b, _ in list(self._over)), np.int16)
-            heard  = local_ai.transcribe(pcm.astype(np.float32) / 32768)
-            verdict = _is_interruption(heard, self._said, self._names, self._flags["name_only"])
-            sure    = verdict == "yes" or (verdict == "maybe" and self._over_maybe)
-            self._over_maybe = verdict == "maybe"
-            if self._is_speaking and sure:
-                self._voice_cut, self._cut_said = True, self._said
-                # What was said so far is the start of the next request.
-                blocks = list(self._over)
-                start  = next((i for i in range(len(blocks))
-                               if sum(v for _, v in blocks[i:i + 12]) >= 3), 0)
-                for b, _ in blocks[max(0, start - 3):]:
-                    self._loop.call_soon_threadsafe(
-                        self.out_queue.put_nowait, {"data": b, "mime_type": "audio/pcm"})
-                self.interrupt()
-        except Exception as e:
-            print(f"[CHASE] Voice interrupt: {e}")
-        finally:
-            self._over_next = time.monotonic() + 0.4
-            self._over_busy = False
+    def _hold_reply(self, on: bool) -> None:
+        """Someone may be talking over CHASE: pause, or carry on."""
+        self._held = on and self._is_speaking
+        if self._is_speaking:
+            self.ui.set_state("LISTENING" if on else "SPEAKING")
+
+    def _cut_in(self) -> None:
+        """Someone is: stop, and take what they said so far as their request."""
+        with self._over_lock:
+            if not self._is_speaking:
+                return                  # just finished; the microphone thread passes it on
+            # In a clean microphone the request cannot contain CHASE's own words.
+            self._voice_cut, self._cut_said = True, "" if self._over.clean else self._said
+            self.interrupt()
+            self._pass_on()
+
+    def _pass_on(self) -> None:
+        self._over_fed = False
+        blocks = self._over.take()
+        if self._told_stop and not self._over.clean:
+            blocks = []                 # around the "stop" there is only CHASE's own voice
+        self._told_stop = False
+        for b in blocks:
+            self._loop.call_soon_threadsafe(
+                self.out_queue.put_nowait, {"data": b, "mime_type": "audio/pcm"})
 
     def _on_ptt(self, held: bool) -> None:
         """Chord pressed or released — may arrive on the hotkey thread."""
@@ -1060,6 +1078,7 @@ class ChaseLive:
         # Only an unfinished turn has anything left to discard. Setting this after
         # the last event (speech outlasts it) used to swallow the NEXT reply.
         self._interrupted = self._turn_open
+        self._cuts += 1
         if self._local and self.session:
             self.session.cancel()
         q = self.audio_in_queue
@@ -1073,13 +1092,14 @@ class ChaseLive:
                     break
             if drained:
                 print(f"[CHASE] ✋ Interrupted — {drained} audio chunks discarded")
+        if self._is_speaking:
+            self.ui.write_log("SYS: Interrupted — listening...")
         self.set_speaking(False)
         # The words we were about to mouth are never going to be spoken now.
         self._visemes.reset()
         self._play_cursor = 0.0     # next batch starts a fresh timeline
         if self._turn_done_event:
             self._turn_done_event.clear()
-        self.ui.write_log("SYS: Interrupted — listening...")
 
     def speak(self, text: str):
         if not self._loop or not self.session:
@@ -1172,7 +1192,8 @@ class ChaseLive:
             turn = get_turn_tuning()
             return {"system": "\n".join(parts), "tools": _all_decls, "voice": get_voice(),
                     "silence_ms": turn["silence_ms"] if turn["enabled"] else 650,
-                    "name": self._asst_name, "for_me": self._for_me}
+                    "name": self._asst_name, "for_me": self._for_me,
+                    "status": autopilot.status, "interrupt": self.interrupt}
 
         cfg = dict(
             response_modalities=["AUDIO"],
@@ -1485,25 +1506,23 @@ class ChaseLive:
                 chase_speaking = self._is_speaking
 
             # ── Barge-in ─────────────────────────────────────────────────────
-            # While CHASE talks the mic is not streamed, but it is still worth
-            # listening to locally: if the user starts speaking, cut the answer
-            # short the way a person would stop when interrupted.
-            #
-            # The whole difficulty is echo — on speakers the mic hears CHASE.
-            # So the test is not "is the mic loud" but "is the mic louder than
-            # the echo of what we are playing right now", sustained long enough
-            # that a cough or a keystroke cannot trigger it.
+            # Talking over a reply stops it: core/barge_in.py.
             if chase_speaking:
-                # Nothing is streamed while CHASE talks. The echo guard points at
-                # blocks that sound like someone else; the words then decide
-                # (see _is_interruption), which holds up in a room it misjudges.
+                # Nothing is streamed while CHASE talks.
                 if (self._local and self._flags["voice_interrupt"] and not self.ui.muted
                         and not self._phone_active and not self._ptt_enabled):
-                    level = _pcm_level(indata)
-                    voice = self._echo.is_user_speech(indata, SEND_SAMPLE_RATE, level)
-                    self._listen_over_reply(indata.tobytes(), voice or (
-                        level > max(0.1, 1.4 * self._echo.expected_level)))
-                return
+                    with self._over_lock:
+                        if self._is_speaking:
+                            self._over_fed = True
+                            self._over.feed(indata.tobytes())
+                            return
+                else:
+                    return
+            if self._over_fed:
+                # The reply ended by itself, perhaps with someone already talking.
+                with self._over_lock:
+                    if self._over_fed:
+                        self._pass_on()
 
             # ── Echo tail ────────────────────────────────────────────────────
             # The speaking flag has dropped but the speakers have not finished.
@@ -1511,7 +1530,7 @@ class ChaseLive:
             # it was addressed, and answers its own last sentence. The microphone
             # stays OPEN — the guard only drops blocks that are our own voice, so
             # replying the instant it stops still works.
-            if self._tail_active():
+            if self._tail_active() and not self._over.clean:
                 try:
                     if not self._echo.is_user_speech(
                             indata, SEND_SAMPLE_RATE, _pcm_level(indata)):
@@ -1709,6 +1728,9 @@ class ChaseLive:
                             # flag and skip all further processing for that turn.
                             if self._interrupted:
                                 self._interrupted = False
+                                if in_buf:
+                                    self.ui.write_log(f"You: {' '.join(in_buf)}")
+                                    store.log_turn("User", " ".join(in_buf))
                                 in_buf  = []
                                 out_buf = []
                                 self._visemes.reset()
@@ -1835,11 +1857,20 @@ class ChaseLive:
 
                 self.set_speaking(True)
 
+                # Someone may be talking over it. The limit is for a microphone
+                # that stops sending, which would leave nobody to say "carry on".
+                cuts, waited = self._cuts, time.monotonic()
+                while self._held and time.monotonic() - waited < 4:
+                    await asyncio.sleep(0.02)
+                if cuts != self._cuts:
+                    self.set_speaking(False)
+                    continue
+
                 # Batch all immediately-available chunks into one write to reduce
                 # thread-pool round-trips (was one asyncio.to_thread per 50ms slice).
-                # Cap at ~200 ms so interrupt() still stops audio within ~200 ms.
+                # Capped at 100 ms, so that interrupt() is felt at once.
                 batch = bytearray(chunk)
-                while len(batch) < 9600:   # 9600 bytes ≈ 200 ms at 24 kHz / 16-bit mono
+                while len(batch) < 4800:   # 4800 bytes = 100 ms at 24 kHz / 16-bit mono
                     try:
                         batch.extend(self.audio_in_queue.get_nowait())
                     except asyncio.QueueEmpty:

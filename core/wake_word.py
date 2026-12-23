@@ -13,6 +13,7 @@ import queue
 import re
 import threading
 from collections import deque
+from functools import lru_cache
 from typing import Callable
 
 import numpy as np
@@ -69,6 +70,11 @@ class QuickEar:
         return t.decode(found[0].sequences_ids[0]).strip()
 
 
+@lru_cache(maxsize=1)
+def quick_ear() -> QuickEar:
+    return QuickEar()
+
+
 def is_call(hear: Callable[..., str], audio: np.ndarray, names: set[str], name: str) -> bool:
     if split_call(hear(audio), names)[0]:
         return True
@@ -110,7 +116,7 @@ class WakeListener:
                 return blocks
 
     def _loop(self) -> None:
-        detector, hear, checked = local_ai.SpeechDetector(silence_ms=350), QuickEar(), False
+        detector, hear, checked = local_ai.SpeechDetector(silence_ms=350), quick_ear(), False
         while True:
             block = self._queue.get()
             try:

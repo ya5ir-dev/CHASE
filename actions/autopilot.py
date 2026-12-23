@@ -346,6 +346,10 @@ class Run:
     def stop(self) -> None:
         self._halt.set()
 
+    def steer(self, change: str) -> None:
+        """The next step already follows this; what is done stays done."""
+        self.goal = f"{self.goal}. CHANGED BY THE USER, this comes first: {change}"[-600:]
+
     def start(self) -> None:
         threading.Thread(target=self._main, daemon=True, name="autopilot").start()
 
@@ -436,14 +440,21 @@ class Run:
             else:
                 repeats = 0
 
-            step = next_step(self.goal, self.done, title, controls)
+            goal = self.goal
+            step = next_step(goal, self.done, title, controls)
             self._check()
+            if goal != self.goal:               # redirected while it was thinking
+                checked = False
+                continue
             do, text = step["do"], str(step.get("text") or "").strip()
             if do == "done" and not checked and self.done:
                 # A small model likes to finish early, so it has to look twice.
                 checked = True
-                step = next_step(self.goal, self.done + [_LOOK_AGAIN], title, controls)
+                step = next_step(goal, self.done + [_LOOK_AGAIN], title, controls)
                 self._check()
+                if goal != self.goal:
+                    checked = False
+                    continue
                 do, text = step["do"], str(step.get("text") or "").strip()
             if do == "done":
                 return f"Done: {text[:120] or self.goal}"
@@ -532,6 +543,16 @@ def running() -> bool:
     return _current is not None
 
 
+def status() -> str:
+    """For the conversation: what is being done on screen right now."""
+    run = _current
+    # Said here, beside the user's words: a small model overlooks it further away,
+    # and then claims a change that it never passed on.
+    return (f"; use_app is busy with: {run.goal}. If the user corrects or redirects this job, you must "
+            "call use_app with action change. For another job, call use_app with action start. "
+            "Answer anything else as usual") if run else ""
+
+
 def stop() -> bool:
     run = _current
     if run:
@@ -541,7 +562,8 @@ def stop() -> bool:
 
 def autopilot(parameters: dict, player=None, speak=None) -> str:
     global _current
-    if str(parameters.get("action") or "start").lower().strip() == "stop":
+    action = str(parameters.get("action") or "start").lower().strip()
+    if action == "stop":
         return "Stopping now." if stop() else "Nothing was running."
     goal = " ".join(str(parameters.get("goal") or "").split())[:300]
     if not goal:
@@ -555,6 +577,9 @@ def autopilot(parameters: dict, player=None, speak=None) -> str:
                   "short sentence and call no tool.")
     with _lock:
         if _current and not _current._halt.is_set():
+            if action == "change":
+                _current.steer(goal)
+                return f"Changed course: {goal}. Say so in a few words."
             _current.then.append(goal)
             return f"It will do this right after the current job: {goal}. Say so in a few words."
         new = _current = Run(goal, player.write_log if player else print, report)
@@ -570,14 +595,16 @@ TOOL = {
         "clicks and types until it is done. Use whenever something must be done IN an app and no other "
         "tool does exactly that: 'open Notepad and write a poem', 'work out 12 times 9 in the "
         "calculator', 'open Spotify and play my liked songs', 'turn on night light in settings', "
-        "'fill in this form'. A task given while another runs is done after it. 'stop' ends everything."
+        "'fill in this form'. While it is busy: 'change' when the user corrects or redirects that job ('no, the other one', "
+        "'make it blue instead'), 'start' for a separate job to do after it, 'stop' to end everything."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "start (default) | stop"},
+            "action": {"type": "STRING", "description": "start (default) | change | stop"},
             "goal":   {"type": "STRING", "description":
-                       "The whole job in the user's words, with every detail they gave, e.g. exact text to type"},
+                       "The whole job in the user's words, with every detail they gave, e.g. exact text to type. "
+                       "For change: only what is different now"},
         },
         "required": [],
     },

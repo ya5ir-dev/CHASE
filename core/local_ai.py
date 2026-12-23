@@ -267,6 +267,11 @@ class SpeechDetector:
     def talking(self) -> bool:
         return bool(self._voice)
 
+    @property
+    def voiced(self) -> float:
+        """Seconds of actual voice in the sentence being spoken."""
+        return self._loud * _FRAME / MIC_RATE
+
     def so_far(self, seconds: float):
         """The sentence being spoken, once there is at least that much of it."""
         return np.concatenate(self._voice) if len(self._voice) * _FRAME >= seconds * MIC_RATE else None
@@ -431,6 +436,8 @@ class LocalSession:
         self._silence = config.get("silence_ms", 650)
         self._name    = config.get("name", "")
         self._for_me  = config.get("for_me", lambda heard: heard)
+        self._status  = config.get("status", lambda: "")
+        self._interrupt = config.get("interrupt", lambda: None)
         self._cancel  = threading.Event()
         self._working = False
         self._tasks: list = []
@@ -499,8 +506,22 @@ class LocalSession:
     # ── listening ────────────────────────────────────────────────────────────
 
     def _heard(self, utterance) -> None:
-        if utterance is not None:
+        if utterance is None:
+            return
+        if self._working:
+            self._tasks.append(asyncio.create_task(self._guard(self._change_course(utterance))))
+        else:
             self._in.put_nowait(utterance)
+
+    async def _change_course(self, utterance) -> None:
+        """Said while an answer is still being worked out: "no, the other one".
+        That answer is dropped, and the next one takes both into account."""
+        text = await asyncio.to_thread(transcribe, utterance)
+        text = self._for_me(text) if re.search(r"\w", text) else ""
+        if text:
+            self._interrupt()                 # it may have just begun to speak
+            self._cancel.set()
+            self._in.put_nowait(text)
 
     async def _watch_mic(self):
         while True:
@@ -521,12 +542,15 @@ class LocalSession:
                 if not text:
                     continue
                 self._out.put_nowait(_content(heard=text))
+            elif isinstance(item, str):       # heard and checked already
+                text, images = item, []
+                self._out.put_nowait(_content(heard=text))
             else:
                 text, images = item
             # The clock goes with the message, not in the instructions: a session
             # lasts for hours, and unchanged instructions stay cached.
             message = {"role": "user",
-                       "content": f"[Now: {datetime.now():%A %Y-%m-%d %H:%M}]\n{text}"}
+                       "content": f"[Now: {datetime.now():%A %Y-%m-%d %H:%M}{self._status()}]\n{text}"}
             if images:
                 message["images"] = images
             self._history.append(message)

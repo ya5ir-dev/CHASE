@@ -30,9 +30,9 @@ To use Google's Gemini instead, add `"ai_provider": "gemini"` and your `gemini_a
 
 ## What it can do
 
-- **Talk:** live voice conversation, or type instead. Push-to-talk is Ctrl+Space. Talk over a reply, or say "stop", to interrupt it.
+- **Talk:** live voice conversation, or type instead. Push-to-talk is Ctrl+Space. Talk over a reply and it stops within about half a second; "yeah" or "okay" does not stop it. You can also correct yourself while it is still thinking.
 - **Control the computer:** apps, music, volume, brightness, windows, keyboard and mouse. Plain commands such as "next song" or "volume up" run at once, without the AI.
-- **Work inside apps:** give it a goal, such as "open Spotify and play my liked songs", and it reads the window, clicks and types step by step while you do the talking (Windows). Say another task and it does that next.
+- **Work inside apps:** give it a goal, such as "open Spotify and play my liked songs", and it reads the window, clicks and types step by step while you do the talking (Windows). Redirect it while it works ("no, the other one"), or say another task and it does that next. It needs no "Hey Chase" until the job is done.
 - **Dictate:** hold Right Ctrl in any app, speak, let go, and your words are typed there (Windows; switch it on under **Controls**).
 - **Work on selected text:** highlight something and say "explain this" or "make this more polite".
 - **Files:** find, read, write, move, rename and organise files in your user folder. Say "undo" to reverse a change.
@@ -41,7 +41,7 @@ To use Google's Gemini instead, add `"ai_provider": "gemini"` and your `gemini_a
 - **Remember:** keeps facts about you in a local file you can view and delete, and can look up what was said in past conversations.
 - **Remind:** timers, alarms and reminders, spoken aloud. The notification appears even when CHASE is closed. Ask what is set, or cancel one.
 - **Notes and lists:** "add milk to my shopping list", "what's on my to-do list".
-- **Phone:** press Remote Control and scan the QR code to use it from your phone on the same Wi-Fi.
+- **Phone:** open **Settings → Use from your phone** and scan the QR code to use it from your phone on the same Wi-Fi.
 - **Plugins:** copy `plugins/_template.py`, edit it, and restart.
 
 In a busy room, switch on **Only answer to its name** under **Controls**. CHASE then ignores anything that does not include its name, except a follow-up straight after its reply.
@@ -62,7 +62,7 @@ While it sleeps, sound is checked for the name on this computer and then thrown 
 - Restarting, shutting down, switching Wi-Fi, and running AI-written desktop code all wait for you to press a button on screen.
 - When CHASE works inside an app, moving the mouse, pressing Escape or saying "stop" ends it. It waits for you to press a button before clicking anything named like Send, Buy or Delete, never fills in password or card fields, and stays out of command windows. Buttons are recognised by their English names.
 - Moving or copying a file never overwrites another one.
-- Phone access is off until you press Remote Control.
+- Phone access is off until you open **Use from your phone**.
 
 ## Project layout
 
@@ -73,7 +73,7 @@ While it sleeps, sound is checked for the name on this computer and then thrown 
 | `ui.py` | The large window |
 | `actions/` | Built-in skills, one file each |
 | `plugins/` | Your own skills |
-| `core/` | The local AI (`local_ai.py`), undo, confirmations, avatar, wake word |
+| `core/` | The local AI (`local_ai.py`), undo, confirmations, avatar, wake word, interruptions |
 | `memory/` | Memory and settings storage |
 | `dashboard/` | The phone page and its server |
 | `tests/` | Run with `python -m unittest discover tests` |
