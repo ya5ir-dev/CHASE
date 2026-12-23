@@ -46,7 +46,16 @@ To use Google's Gemini instead, add `"ai_provider": "gemini"` and your `gemini_a
 
 In a busy room, switch on **Only answer to its name** under **Controls**. CHASE then ignores anything that does not include its name, except a follow-up straight after its reply.
 
-The optional wake phrase is still **"Hey Jarvis"**, because that is the phrase the ready-made voice model was trained on.
+## The orb
+
+CHASE starts as a small orb in the corner of the screen and sleeps until you say **"Hey Chase"** (or "Hey" and the name you gave it). You can go straight on: "Hey Chase, open Notepad". After an answer it listens for 10 more seconds, so a follow-up needs no name, and then it goes back to sleep.
+
+- **Click** it to wake it without speaking, to send it back to sleep, or to cut an answer short.
+- **Drag** it anywhere; it remembers the place.
+- **Double-click** it for the large window. Closing that window brings the orb back.
+- **Right-click** it to mute or quit.
+
+While it sleeps, sound is checked for the name on this computer and then thrown away. To have CHASE listen all the time instead, switch off **Sleep until "Hey Chase"** under **Controls**; the spoken morning briefing only runs that way.
 
 ## Safety
 
@@ -60,7 +69,8 @@ The optional wake phrase is still **"Hey Jarvis"**, because that is the phrase t
 | Path | What it holds |
 |---|---|
 | `main.py` | The live session: audio, tools, reconnecting |
-| `ui.py` | The desktop window |
+| `orb.py` | The floating orb |
+| `ui.py` | The large window |
 | `actions/` | Built-in skills, one file each |
 | `plugins/` | Your own skills |
 | `core/` | The local AI (`local_ai.py`), undo, confirmations, avatar, wake word |

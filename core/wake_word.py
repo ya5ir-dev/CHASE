@@ -1,211 +1,135 @@
 """
-Local wake-word detection for CHASE ("Hey Jarvis").
+Waking CHASE by voice: "Hey Chase", or "Hey" and whatever name it was given.
 
-Design goals:
-  • ZERO cost when the feature is off — openwakeword is imported ONLY inside
-    start()/install helpers, never at module load. If the user never enables
-    wake word, none of this touches the app.
-  • ZERO latency on the audio path — the microphone callback only ever does a
-    cheap, non-blocking queue push (feed()); the actual model inference runs in
-    this module's own background thread, so the real-time audio thread and the
-    Gemini stream are never slowed.
-  • Fully local & offline — audio fed here never leaves the machine; there is no
-    network call except the one-time model download the user triggers from the UI.
-
-openwakeword ships small ONNX models (a few MB each) and runs comfortably on a
-CPU. The pretrained wake phrase used here is "Hey Jarvis".
+While CHASE is asleep the microphone comes here and nowhere else. A tiny speech
+detector (well under 1% of a processor) waits for someone to talk; only then is
+the opening of the sentence turned into words, on this computer, and compared
+with the name. Nothing is kept or sent. Because the words decide, any name works
+and there is no separate wake-word model to download.
 """
 from __future__ import annotations
 
 import queue
-import subprocess
-import sys
+import re
 import threading
-from pathlib import Path
+from collections import deque
 from typing import Callable
 
-# Pretrained openwakeword model that listens for "Hey Jarvis".
-WAKE_MODEL = "hey_jarvis"
-# Score in [0,1]; above this counts as a detection. Tunable per environment.
-DEFAULT_THRESHOLD = 0.5
-# Mic frames arrive at 16 kHz int16; this is just the detector's input rate.
-SAMPLE_RATE = 16000
+import numpy as np
+
+from core import local_ai
+
+# How speech recognition tends to write "hey" and "Chase".
+_HEY   = {"hey", "hay", "he", "h", "hi", "eh", "ok", "okay", "8"}
+_ALIKE = {"chase": {"chace", "chayce", "chaise", "chays", "jace", "jase", "trace"}}
+_CALL  = re.compile(r"\W*(\w+)\W+(\w+)(?:'s)?\W*(.*)", re.S)
+
+_LOOK_AT = 1.6        # seconds of a sentence to hear before checking it
+_LEAD    = 8          # microphone blocks kept from before the speech, ~0.5 s
 
 
-def is_installed() -> bool:
-    """True if the openwakeword package is importable (no model check)."""
-    try:
-        import importlib.util
-        return importlib.util.find_spec("openwakeword") is not None
-    except Exception:
-        return False
+def split_call(heard: str, names: set[str], called: bool = False) -> tuple[bool, str]:
+    """("Hey Chase, open Notepad") -> (True, "open Notepad"). `called`: it has
+    just been woken, so either half is enough to know the call by, however the
+    other was spelt: "Hey Jason", "Hate Chase"."""
+    firsts = {n.split()[0].lower() for n in names if n.strip()}
+    firsts |= {a for n in firsts for a in _ALIKE.get(n, ())}
+    if called and (m := _CALL.match(heard)) and (m[1].lower() in _HEY or m[2].lower() in firsts):
+        called, heard = True, m[3]
+    else:
+        called = False
+    while (m := _CALL.match(heard)) and m[1].lower() in _HEY and m[2].lower() in firsts:
+        called, heard = True, m[3]
+    return called, heard.strip()
 
 
-def is_ready() -> bool:
-    """True if openwakeword is installed AND its model files are present on disk.
+class QuickEar:
+    """Speech recognition for a couple of seconds, some 30 times cheaper than
+    local_ai.transcribe: that always works through half a minute of sound, on
+    many threads, which would be felt in a game each time someone spoke."""
 
-    This is a cheap, DETERMINISTIC file-existence check. It deliberately does NOT
-    construct a Model to probe readiness — doing that is slow and, worse, can clash
-    with the detector's own Model when it's already running, which intermittently
-    returned False and made the UI flicker to 'not downloaded'. Never raises.
-    """
-    if not is_installed():
-        return False
-    try:
-        import openwakeword
-        models_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
-        if not models_dir.is_dir():
-            return False
-        has_wake = (any(models_dir.glob(f"{WAKE_MODEL}*.onnx"))
-                    or any(models_dir.glob(f"{WAKE_MODEL}*.tflite")))
-        has_mel = (any(models_dir.glob("melspectrogram*.onnx"))
-                   or any(models_dir.glob("melspectrogram*.tflite")))
-        has_emb = (any(models_dir.glob("embedding_model*.onnx"))
-                   or any(models_dir.glob("embedding_model*.tflite")))
-        return bool(has_wake and has_mel and has_emb)
-    except Exception:
-        return False
+    _FRAMES = 600         # 6 s. Less is cheaper still, but the words fall apart.
 
+    def __init__(self):
+        from faster_whisper import WhisperModel
+        from faster_whisper.tokenizer import Tokenizer
+        local_ai._get_whisper()                  # downloads the files if need be
+        self._model  = WhisperModel(local_ai.WHISPER, device="cpu", compute_type="int8",
+                                    cpu_threads=2, local_files_only=True)
+        self._tokens = Tokenizer(self._model.hf_tokenizer, False)
 
-def install_and_download(logger: Callable[[str], None] = print,
-                         notify: Callable[[str], None] | None = None) -> tuple[bool, str]:
-    """
-    One-click setup for the UI button: pip-install openwakeword if missing, then
-    download the wake model. Returns (ok, message). Never raises — every failure
-    is reported through the returned message and the logger.
-    """
-    _tell = notify or (lambda _msg: None)
-    try:
-        if not is_installed():
-            logger("Wake word: installing openwakeword (one-time)…")
-            _tell("Wake word: installing openwakeword (one-time)…")
-            r = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "openwakeword"],
-                capture_output=True, text=True,
-            )
-            if r.returncode != 0:
-                tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
-                return False, f"pip install failed: {tail[0][:160]}"
-        # Download the pretrained melspectrogram/embedding + wake models.
-        logger("Wake word: downloading models…")
-        _tell("Wake word: downloading models…")
-        try:
-            import openwakeword.utils as _u
-            try:
-                _u.download_models([WAKE_MODEL])
-            except TypeError:
-                _u.download_models()   # older signature downloads the default set
-        except Exception as e:
-            return False, f"model download failed: {e}"
-
-        if not is_ready():
-            return False, "installed, but the wake model could not be loaded."
-        logger("Wake word: ready.")
-        return True, "Wake word installed and ready."
-    except Exception as e:
-        return False, f"setup error: {e}"
+    def __call__(self, audio: np.ndarray, hint: str = "") -> str:
+        sound = self._model.feature_extractor(audio)[..., :self._FRAMES]
+        sound = np.pad(sound, ((0, 0), (0, self._FRAMES - sound.shape[-1])))
+        t = self._tokens
+        start = [t.sot_prev, *t.encode(" " + hint)] if hint else []
+        start += [*t.sot_sequence, t.no_timestamps]
+        found = self._model.model.generate(self._model.encode(sound), [start], beam_size=1,
+                                           max_length=len(start) + 14)
+        return t.decode(found[0].sequences_ids[0]).strip()
 
 
-class WakeWordDetector:
-    """
-    Runs the wake model in a dedicated thread. The mic thread calls feed() with
-    raw int16 frames; detections invoke on_detect() (called from this thread —
-    the callback must marshal to whatever loop/UI it needs).
-    """
-
-    def __init__(self, on_detect: Callable[[], None],
-                 threshold: float = DEFAULT_THRESHOLD,
-                 logger: Callable[[str], None] = print,
-                 notify: Callable[[str], None] | None = None):
-        self._on_detect = on_detect
-        self._threshold = threshold
-        self._logger    = logger
-        # See PluginRegistry: `logger` is the console and gets everything,
-        # `notify` is the activity log and gets only what the user must act on.
-        self._notify    = notify or (lambda _msg: None)
-        self._queue: queue.Queue = queue.Queue(maxsize=50)
-        self._thread: threading.Thread | None = None
-        self._running = False
-        self._model = None
-        self._ready = False
-
-    def start(self) -> bool:
-        """Load the model and spawn the inference thread. Returns True on success.
-        Safe to call again — a no-op if already running. Never raises."""
-        if self._running:
-            return True
-        try:
-            from openwakeword.model import Model
-            self._model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
-        except Exception as e:
-            self._logger(f"Wake word: could not load model — {e}")
-            self._notify("Wake word unavailable — use the WAKE NOW button.")
-            self._model = None
-            return False
-        self._running = True
-        self._ready = True
-        self._thread = threading.Thread(target=self._loop, daemon=True, name="WakeWordThread")
-        self._thread.start()
-        self._logger("Wake word: listening for 'Hey Jarvis'.")
+def is_call(hear: Callable[..., str], audio: np.ndarray, names: set[str], name: str) -> bool:
+    if split_call(hear(audio), names)[0]:
         return True
+    # Listen again to just the first words with the name in mind. That settles an
+    # accent or a noisy room, and "Hey Jason" still comes back as Jason. As a
+    # hint the name must look like one: "Hey CHASE" works far worse.
+    first = audio[:int(1.2 * local_ai.MIC_RATE)]
+    return split_call(hear(first, f"Hey {name.split()[0].capitalize()}"), names)[0]
 
-    def stop(self) -> None:
-        self._running = False
-        # unblock the thread if it's waiting on the queue
+
+class WakeListener:
+    """feed() it microphone blocks; it calls on_wake() from its own thread."""
+
+    def __init__(self, names: Callable[[], tuple[set[str], str]], on_wake: Callable[[], None]):
+        self._names, self._on_wake = names, on_wake
+        self._queue: queue.Queue = queue.Queue(maxsize=200)
+        self._kept: deque = deque()          # the sentence so far, as raw blocks
+        self._thread: threading.Thread | None = None
+
+    def feed(self, block: bytes) -> None:
+        """From the microphone callback: never blocks."""
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="wake")
+            self._thread.start()
         try:
-            self._queue.put_nowait(None)
-        except Exception:
-            pass
-        self._model = None
-        self._ready = False
-
-    @property
-    def ready(self) -> bool:
-        return self._ready
-
-    def feed(self, frame_int16) -> None:
-        """Called from the mic callback (real-time thread). Must stay cheap and
-        never block — the frame is copied and dropped if the queue is backed up."""
-        if not self._running:
-            return
-        try:
-            # frame_int16 is a numpy int16 array (possibly 2-D mono) — flatten to 1-D
-            data = frame_int16[:, 0].copy() if getattr(frame_int16, "ndim", 1) > 1 else frame_int16.copy()
-            self._queue.put_nowait(data)
+            self._queue.put_nowait(block)
         except queue.Full:
             pass
-        except Exception:
-            pass
+
+    def take(self) -> list[bytes]:
+        """Everything heard since the sentence began, so that a request made in
+        the same breath as the name is not lost."""
+        blocks = list(self._kept)
+        self._kept.clear()
+        while True:
+            try:
+                blocks.append(self._queue.get_nowait())
+            except queue.Empty:
+                return blocks
 
     def _loop(self) -> None:
-        import numpy as np
-        while self._running:
+        detector, hear, checked = local_ai.SpeechDetector(silence_ms=350), QuickEar(), False
+        while True:
+            block = self._queue.get()
             try:
-                frame = self._queue.get()
-                if frame is None or not self._running:
-                    break
-                scores = self._model.predict(np.asarray(frame, dtype=np.int16))
-                score = 0.0
-                if isinstance(scores, dict):
-                    # match the jarvis model regardless of exact key suffix
-                    for k, v in scores.items():
-                        if "jarvis" in k.lower():
-                            score = max(score, float(v))
-                    if score == 0.0 and scores:
-                        score = max(float(v) for v in scores.values())
-                if score >= self._threshold:
-                    # drain any backlog so we don't double-fire on the same utterance
-                    self._drain()
-                    try:
-                        self._on_detect()
-                    except Exception as e:
-                        self._logger(f"Wake word: on_detect error — {e}")
+                self._kept.append(block)
+                whole   = detector.feed(block)
+                opening = whole if whole is not None else detector.so_far(_LOOK_AT)
+                woken   = False
+                if opening is not None and not checked:
+                    checked = True
+                    woken   = is_call(hear, opening[:int(2 * local_ai.MIC_RATE)], *self._names())
+                if woken:
+                    self._on_wake()
+                    detector.reset()
+                if woken or not detector.talking:
+                    checked = False
+                    while len(self._kept) > _LEAD:
+                        self._kept.popleft()
             except Exception as e:
-                self._logger(f"Wake word: inference error — {e}")
-
-    def _drain(self) -> None:
-        try:
-            while True:
-                self._queue.get_nowait()
-        except Exception:
-            pass
+                print(f"[Wake] {e}")
+                self._kept.clear()
+                detector.reset()
+                checked = False

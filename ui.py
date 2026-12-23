@@ -2796,20 +2796,22 @@ class MainWindow(QMainWindow):
     _cam_stream_sig = pyqtSignal(bool)       # True=start live stream, False=stop
     _cam_frame_sig  = pyqtSignal(bytes)      # live camera frame → HUD area
     _video_open_sig  = pyqtSignal(str, str, bool, str)  # video, title, muted, audio
-    _wake_btns_sig   = pyqtSignal()          # wake state resolved off-thread
     _video_close_sig = pyqtSignal()
     _video_mute_sig  = pyqtSignal(bool)
     _clipboard_sig  = pyqtSignal(str)        # clipboard text changed (thread-safe)
     _confirm_sig    = pyqtSignal(str, str)   # (title, detail) — irreversible-action gate
     _confirm_hide_sig = pyqtSignal()
-    _wake_dl_sig    = pyqtSignal(bool, str)  # wake-word install finished (ok, message)
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
 
+    seen            = pyqtSignal(bool)       # the window came on screen, or left it
+
     def __init__(self, face_path: str):
         super().__init__()
         self._face_path = face_path
+        self.asked: tuple[str, str] | None = None   # the question waiting for a yes
+        self.unseen = False                  # something to read arrived while hidden
 
         # Load customization from config
         _cfg = _read_full_config()
@@ -3066,7 +3068,6 @@ class MainWindow(QMainWindow):
         # Quick-access drawer (floating overlay, built after central widget layout is done)
         self._quick_drawer = self._build_quick_drawer()
         self._ctrl_drawer = self._build_controls_drawer()
-        self._warm_wake_state()
         self._update_autostart_btn(self._check_autostart())
         from memory.config_manager import get_brief_enabled as _gbe
         self._update_brief_btn(_gbe())
@@ -3092,12 +3093,10 @@ class MainWindow(QMainWindow):
         self._confirm_hide_sig.connect(self._hide_confirm_banner)
         self._cam_stream_sig.connect(self._on_cam_stream)
         self._cam_frame_sig.connect(self._on_cam_frame)
-        self._wake_btns_sig.connect(self._refresh_wake_btns)
         self._video_open_sig.connect(self._on_video_open)
         self._video_close_sig.connect(self._on_video_close)
         self._video_mute_sig.connect(self._on_video_mute)
         self._clipboard_sig.connect(self._show_clipboard_panel)
-        self._wake_dl_sig.connect(self._on_wake_install_done)
         self._quiz_sig.connect(self._show_quiz)
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
@@ -3139,6 +3138,7 @@ class MainWindow(QMainWindow):
     # --- Live camera stream in HUD area ------------------------------------
     def _on_cam_stream(self, start: bool) -> None:
         if start:
+            self.come_forward()
             self._hud_cam_stack.setCurrentIndex(1)
         else:
             self._hud_cam_stack.setCurrentIndex(0)
@@ -3210,6 +3210,7 @@ class MainWindow(QMainWindow):
             self.write_log("SYS: Video playback is not available in this Qt "
                            "install.")
             return
+        self.come_forward()
         # A video and the live camera cannot share the centre of the HUD.
         self._cam_stop.set()
 
@@ -3692,6 +3693,27 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._log.append_log(f"ERR: Shortcut failed — {e}")
 
+    def call_name(self) -> str:
+        """The name as it is said, not shouted: Hey Chase."""
+        name = self._assistant_name
+        return name.capitalize() if name.isupper() else name
+
+    def come_forward(self) -> None:
+        """Open the window from the orb."""
+        self.show()
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.unseen = False
+        self.seen.emit(True)
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self.seen.emit(False)               # closed or minimised: the orb stays
+
     def _toggle_fullscreen(self):
         if self.isFullScreen():
             self.showNormal()
@@ -3763,6 +3785,8 @@ class MainWindow(QMainWindow):
         who, text = LogWidget.parse(line, self._log._ai_name)
         if who in ("you", "ai"):
             self.hud.set_words(who, text)
+        elif who == "err":                      # the orb has no log to show it in
+            self.hud.set_words("ai", text)
         elif who == "sys" and "🖱" in line:
             step = re.match(r"\d+\. (.+)", text)
             self.hud.set_words("step", step[1][0].upper() + step[1][1:] if step else "")
@@ -3804,6 +3828,14 @@ class MainWindow(QMainWindow):
             """)
             btn.clicked.connect(action)
             lay.addWidget(btn)
+        self._orb_btn = QPushButton("Shrink to orb")
+        self._orb_btn.setFixedHeight(32)
+        self._orb_btn.setFont(_f(9))
+        self._orb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._orb_btn.setStyleSheet(self._bar_style(False))
+        self._orb_btn.clicked.connect(self.hide)
+        lay.addSpacing(8)
+        lay.addWidget(self._orb_btn)
         return w
 
     def _tick_clock(self):
@@ -3907,6 +3939,7 @@ class MainWindow(QMainWindow):
             (MenuRow("Plugin settings"),         self._open_plugin_settings),
             (MenuRow("Create desktop shortcut"), self._create_desktop_shortcut),
             (self._autostart_btn,                self._toggle_autostart),
+            (MenuRow("Quit"),                    QApplication.quit),
         ])
         credit = QLabel("Based on Mark LV by FatihMakes")
         credit.setFont(_f(7))
@@ -3931,30 +3964,10 @@ class MainWindow(QMainWindow):
             (self._hud_btn,        self._toggle_hud_style),
             (full,                 self._toggle_fullscreen),
         ])
-        # Neutral until the real state lands from the background warm-up.
-        self._wake_btn.show_as("Wake up on \"Hey Jarvis\"", note="…")
-        self._wake_sleep_btn.hide()
+        self._refresh_wake_btns()
         self._refresh_talk_btns()
         self._refresh_hud_btn()
         return w
-
-    def _warm_wake_state(self) -> None:
-        """Work out the wake-word state off the UI thread, once.
-
-        It used to be resolved when the drawer opened, and that made opening the
-        drawer take two seconds the first time — measured at 2.10s, all of it
-        `import openwakeword` dragging in onnxruntime behind it. The button
-        count had nothing to do with it; the Qt thread was simply waiting on an
-        import. Afterwards the same check costs about a millisecond, so it only
-        ever needed to happen somewhere other than in front of the user.
-        """
-        def work():
-            try:
-                self._wake_state()
-            except Exception:
-                pass
-            self._wake_btns_sig.emit()
-        threading.Thread(target=work, daemon=True, name="wake-state-warm").start()
 
     def _toggle_drawer(self, checked: bool):
         if checked:
@@ -4091,6 +4104,7 @@ class MainWindow(QMainWindow):
         # The panel opens below the head, so the head looks down at it. It is a
         # tiny thing that answers "did that land?" before you read a word.
         self.hud.glance(0.0, -0.85, hold=1.3)
+        self.unseen = not self.isVisible()
         self._content_title_lbl.setText(title[:48])
         self._content_ts_lbl.setText(_time.strftime("%H:%M:%S"))
         self._content_display.setPlainText(text)
@@ -4127,6 +4141,7 @@ class MainWindow(QMainWindow):
 
     def _show_review(self, title: str, summary: str, findings, unclear):
         """Slot — Qt main thread. Lays a document review into the content panel."""
+        self.come_forward()
         e = self._esc
         parts = [f'<div style="color:{C.TEXT}; font-family:{_FONTS[0]};">']
 
@@ -4297,6 +4312,7 @@ class MainWindow(QMainWindow):
         """Slot — Qt main thread. Puts a fresh quiz on the board."""
         if not questions:
             return
+        self.come_forward()
         self._quiz = {
             "topic": topic or "",
             "questions": list(questions),
@@ -4593,39 +4609,19 @@ class MainWindow(QMainWindow):
     # ── Wake word settings ───────────────────────────────────────────────────
 
     def _wake_state(self) -> dict:
-        """Combined state for the two wake-word buttons. Readiness is a cheap,
-        deterministic on-disk check now (see core.wake_word.is_ready), so there
-        is nothing to cache — the button never flickers to a stale value."""
         if self.wake_get_state:
-            try:
-                s = self.wake_get_state()
-                return {"ready": bool(s.get("ready")),
-                        "enabled": bool(s.get("enabled")),
-                        "awake": bool(s.get("awake"))}
-            except Exception:
-                pass
-        # Before ChaseLive has wired its callback (drawer built at startup).
-        ready, enabled = False, False
-        try:
-            from core.wake_word import is_ready
-            from memory.config_manager import get_wake_word_enabled
-            ready, enabled = is_ready(), get_wake_word_enabled()
-        except Exception:
-            pass
-        return {"ready": ready, "enabled": enabled, "awake": True}
+            return self.wake_get_state()
+        from memory.config_manager import get_wake_word_enabled     # still starting up
+        on = get_wake_word_enabled()
+        return {"enabled": on, "awake": not on}
 
     def _refresh_wake_btns(self):
-        if not hasattr(self, '_wake_btn'):
-            return
         st = self._wake_state()
-        self._wake_btn.setEnabled(True)
-        self._wake_btn.setToolTip("On: CHASE sleeps until you say Hey Jarvis.")
-        if st["ready"]:
-            self._wake_btn.show_as("Wake up on \"Hey Jarvis\"", st["enabled"])
-        else:
-            self._wake_btn.show_as("Wake up on \"Hey Jarvis\"", note="Download")
-        self._wake_sleep_btn.setVisible(st["ready"] and st["enabled"])
+        self._wake_btn.show_as(f'Sleep until "Hey {self.call_name()}"', st["enabled"])
+        self._wake_btn.setToolTip("Off: CHASE listens and answers all the time.")
+        self._wake_sleep_btn.setVisible(st["enabled"])
         self._wake_sleep_btn.show_as("Go to sleep now" if st["awake"] else "Wake up now")
+        self._brief_btn.setVisible(not st["enabled"])   # it would have to talk in its sleep
 
     _FLAG_TEXT = {
         "name_only": ("Only answer to its name",
@@ -4753,36 +4749,8 @@ class MainWindow(QMainWindow):
                 pass
 
     def _toggle_wake_word(self):
-        st = self._wake_state()
-        if not st["ready"]:
-            # First time: download openwakeword + model in a worker thread.
-            self._wake_btn.show_as("Wake up on \"Hey Jarvis\"", note="Downloading…")
-            self._wake_btn.setEnabled(False)
-            def _work():
-                try:
-                    from core.wake_word import install_and_download
-                    ok, msg = install_and_download(
-                        logger=lambda m: self._log_sig.emit(f"SYS: {m}"))
-                except Exception as e:
-                    ok, msg = False, str(e)
-                if ok and self.on_wake_toggle:
-                    try:
-                        self.on_wake_toggle(True)   # auto-enable after a successful download
-                    except Exception:
-                        pass
-                self._wake_dl_sig.emit(ok, msg)
-            threading.Thread(target=_work, daemon=True).start()
-            return
-        # Already downloaded → just flip enabled/disabled through ChaseLive.
         if self.on_wake_toggle:
-            try:
-                self.on_wake_toggle(not st["enabled"])
-            except Exception:
-                pass
-        self._refresh_wake_btns()
-
-    def _on_wake_install_done(self, ok: bool, msg: str):
-        self._log_sig.emit(f"SYS: {'Wake word ready.' if ok else 'Wake word setup failed: ' + msg}")
+            self.on_wake_toggle(not self._wake_state()["enabled"])
         self._refresh_wake_btns()
 
     def _tap_wake_manual(self):
@@ -4909,6 +4877,7 @@ class MainWindow(QMainWindow):
 
     def _show_confirm_banner(self, title: str, detail: str):
         self._hide_confirm_banner()
+        self.asked = (title, detail)
         ov = ConfirmBanner(title, detail, parent=self.centralWidget())
         ov.answered.connect(self._on_confirm_answered)
         self._confirm_overlay = ov
@@ -4929,6 +4898,7 @@ class MainWindow(QMainWindow):
         ov.move(max(8, middle - ov.width() // 2), max(8, self._bar_top() - ov.height() - 14))
 
     def _hide_confirm_banner(self):
+        self.asked = None
         ov = getattr(self, "_confirm_overlay", None)
         if ov is not None:
             ov.hide()
@@ -5026,7 +4996,7 @@ class MainWindow(QMainWindow):
             self._apply_state("MUTED")
             self._log.append_log("SYS: Microphone muted." + (f" {note}" if note else ""))
         else:
-            self._apply_state("LISTENING")
+            self._apply_state("LISTENING" if self._wake_state()["awake"] else "SLEEPING")
             self._log.append_log("SYS: Microphone active." + (f" {note}" if note else ""))
 
     def _style_mute_btn(self):
@@ -5101,7 +5071,13 @@ class ChaseUI:
         self._app.setStyle("Fusion")
         self._win = MainWindow(face_path)
         self.root = _RootShim(self._app)
-        self._win.show()
+        self._app.setQuitOnLastWindowClosed(False)
+        from orb import Orb                     # it draws with this module's colours
+        self._orb = Orb(self._win)
+        if self._win._ready:
+            self._win.seen.emit(False)
+        else:
+            self._win.show()                    # the first start has questions to ask
 
     @property
     def muted(self) -> bool:
@@ -5259,6 +5235,13 @@ class ChaseUI:
 
     def set_state(self, state: str):
         self._win._state_sig.emit(state)
+
+    def call_name(self) -> str:
+        return self._win.call_name()
+
+    def show_words(self, who: str, text: str) -> None:
+        """Thread-safe: put words on the dial and the orb as they are spoken."""
+        self._win.hud.set_words(who, text)
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)

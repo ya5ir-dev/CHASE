@@ -6,11 +6,8 @@ packages in requirements.txt carry `sys_platform` markers, so a macOS or Linux
 user never pulls Windows-only libraries (and vice-versa). Then it fetches the
 Playwright browsers needed for web automation (current-OS builds only).
 
-Two things it deliberately does NOT install:
-  * the optional local wake word ("Hey Jarvis") — one-click, opt-in, from
-    Controls → Wake up inside the app;
-  * anything for the avatar — the holographic head renders in software on the
-    PyQt6 and numpy already listed here. No GPU, no OpenGL, no extra packages.
+It installs nothing for the avatar: the holographic head renders in software on
+the PyQt6 and numpy already listed here. No GPU, no OpenGL, no extra packages.
 """
 import platform
 import subprocess
@@ -122,7 +119,7 @@ def main() -> None:
     print("\n✅ Setup complete!")
     print("   1) Install Ollama (https://ollama.com), then run:  ollama pull qwen3.5:4b")
     print("   2) Launch it:  python main.py")
-    print("   3) (Optional) Enable 'Hey Jarvis' from Controls → Wake up.")
+    print('   3) Say "Hey Chase"')
 
 
 if __name__ == "__main__":

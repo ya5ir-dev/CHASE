@@ -88,13 +88,11 @@ from core                      import audio_devices
 from core.action_loader        import discover_actions
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
-from core.wake_word            import (
-    WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
-)
+from core.wake_word            import WakeListener, split_call
 
-# How long the assistant stays awake with no user speech before it auto-sleeps
-# again (wake-word mode only).
-WAKE_SLEEP_TIMEOUT = 120.0   # seconds (2 minutes)
+# After an answer CHASE keeps listening this long, so a follow-up needs no
+# "Hey Chase". Then it goes back to sleep.
+FOLLOW_UP = 10.0
 
 def get_base_dir():
     if getattr(sys, "frozen", False):
@@ -631,6 +629,7 @@ class ChaseLive:
         # callback needs them many times a second.
         self._flags                = {k: get_flag(k) for k in FLAGS}
         self._names                = {"chase", "jarvis"}
+        self._asst_name            = "CHASE"        # both are set again on connecting
         self._last_spoke           = 0.0     # when CHASE last finished talking
         self._said                 = ""      # words of the reply being spoken
         # Voice interruption: recent microphone blocks, and which held a voice.
@@ -708,13 +707,16 @@ class ChaseLive:
         self.ui.get_plugin_settings = self._plugin_registry.settings_schemas  # Settings menu
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
 
-        # ── Wake word ────────────────────────────────────────────────────────
-        # _awake gates the mic (see _listen_audio) and the background speakers.
-        # It is True whenever wake word is OFF, so default behaviour is unchanged.
-        self._wake_enabled     = get_wake_word_enabled()
-        self._awake            = not self._wake_enabled
-        self._wake_detector: WakeWordDetector | None = None
-        self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
+        # ── Waking ───────────────────────────────────────────────────────────
+        # Asleep, the microphone reaches only the wake listener. With waking
+        # switched off CHASE is simply always awake.
+        self._wake_enabled  = get_wake_word_enabled()
+        self._awake         = not self._wake_enabled
+        self._wake_lock     = threading.Lock()
+        self._greeted       = False
+        self._just_called   = False    # the next words heard begin with the call
+        self._wake_listener = WakeListener(lambda: (self._names, self._asst_name),
+                                           lambda: self.wake(called=True))
 
         # Restore the saved push-to-talk preference. Doing it here rather than
         # in __init__ means the hotkey thread only exists once there is a
@@ -726,101 +728,63 @@ class ChaseLive:
                 print(f"[CHASE] ⚠ Push-to-talk unavailable: {e}")
         if self._flags["dictation"]:
             self._on_flag("dictation", True)
-        # UI control surface for the Wake Word settings section.
-        self.ui.wake_is_ready    = wake_is_ready          # () -> bool
-        self.ui.wake_get_state   = self._wake_state       # () -> dict
-        self.ui.on_wake_toggle   = self._ui_wake_toggle   # (enable: bool) -> str
-        self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
-        self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
+        self.ui.wake_get_state = self._wake_state       # () -> dict
+        self.ui.on_wake_toggle = self._ui_wake_toggle   # (enable: bool) -> None
+        self.ui.on_wake_manual = self._ui_wake_manual   # () -> None
 
-    # ── Wake word: state machine ─────────────────────────────────────────────
+    # ── Awake and asleep ─────────────────────────────────────────────────────
 
     def _wake_state(self) -> dict:
-        # A loaded, running detector is definitively ready; otherwise fall back
-        # to the cheap on-disk model-file check (no Model construction).
-        ready = bool(self._wake_detector and self._wake_detector.ready) or wake_is_ready()
-        return {"enabled": self._wake_enabled, "awake": self._awake, "ready": ready}
+        return {"enabled": self._wake_enabled, "awake": self._awake}
 
-    def _ensure_wake_detector(self) -> bool:
-        """Load the detector once (model loads on first start). Idempotent."""
-        if self._wake_detector is None:
-            self._wake_detector = WakeWordDetector(
-                on_detect=self._on_wake_detected,
-                logger=lambda m: print(f"[Wake] {m}"),
-                notify=lambda m: self.ui.write_log(f"SYS: {m}"),
-            )
-        if not self._wake_detector.ready:
-            return self._wake_detector.start()
-        return True
-
-    def _on_wake_detected(self) -> None:
-        """Called from the detector thread when 'Hey Jarvis' is heard."""
-        self.wake(reason="wake word")
-
-    def wake(self, reason: str = "wake word") -> None:
-        if self._awake:
-            return
-        self._awake = True
-        self._last_user_speech = time.monotonic()   # start the auto-sleep clock now
+    def _show_idle(self) -> None:
+        """Nothing is being said or done: show whether CHASE is listening."""
         if not self.ui.muted:
-            self.ui.set_state("LISTENING")
-        self.ui.write_log(f"SYS: Awake — {reason}.")
+            self.ui.set_state("LISTENING" if self._awake else "SLEEPING")
 
-    def sleep(self, reason: str = "timeout") -> None:
+    def wake(self, called: bool = False) -> None:
+        # The lock keeps the sentence in order: what the wake listener heard goes
+        # to the conversation before anything the microphone delivers next.
+        with self._wake_lock:
+            if self._awake:
+                return
+            self._awake, self._just_called = True, called
+            self._last_user_speech = time.monotonic()
+            if called and self._loop and self.out_queue is not None:
+                for block in self._wake_listener.take():
+                    self._loop.call_soon_threadsafe(
+                        self.out_queue.put_nowait, {"data": block, "mime_type": "audio/pcm"})
+        self._show_idle()
+
+    def sleep(self) -> None:
         if not self._awake:
             return
         self._awake = False
         self.set_speaking(False)
-        self.ui.set_state("SLEEPING")
-        self.ui.write_log(f"SYS: Sleeping — {reason}. Say 'Hey Jarvis' to wake me.")
+        self._show_idle()
+
+    def _done_talking(self) -> bool:
+        """Has the conversation been over for long enough to go back to sleep?"""
+        if self._is_speaking or self._turn_open or getattr(self.session, "busy", False):
+            return False
+        return time.monotonic() - max(self._last_user_speech, self._last_spoke) > FOLLOW_UP
 
     async def _run_sleep_watch(self) -> None:
-        """Auto-sleep after the configured silence window (wake-word mode only)."""
         while True:
-            await asyncio.sleep(5)
-            if not self._wake_enabled or not self._awake:
-                continue
-            with self._speaking_lock:
-                speaking = self._is_speaking
-            if speaking:
-                continue
-            if (time.monotonic() - self._last_user_speech) > self._wake_sleep_timeout:
-                self.sleep(reason="no speech for 2 minutes")
+            await asyncio.sleep(0.5)
+            if self._wake_enabled and self._awake and self._done_talking():
+                self.sleep()
 
-    # ── Wake word: UI callbacks (called from the Qt thread) ──────────────────
-
-    def _ui_wake_toggle(self, enable: bool) -> str:
-        """Enable/disable wake word from the settings UI. Returns a status token:
-        'enabled' | 'disabled' | 'need_download'."""
-        if enable:
-            if not wake_is_ready():
-                return "need_download"
-            self._wake_enabled = True
-            save_wake_word_enabled(True)
-            self._ensure_wake_detector()
-            self.sleep(reason="wake word enabled")
-            return "enabled"
-        else:
-            self._wake_enabled = False
-            save_wake_word_enabled(False)
-            self.wake(reason="wake word disabled")
-            return "disabled"
+    def _ui_wake_toggle(self, enable: bool) -> None:
+        """The switch in the Controls menu."""
+        self._wake_enabled = enable
+        save_wake_word_enabled(enable)
+        self.sleep() if enable else self.wake()
 
     def _ui_wake_manual(self) -> None:
-        """Manual sleep/wake button in the UI."""
-        if not self._wake_enabled:
-            return
-        if self._awake:
-            self.sleep(reason="you tapped sleep")
-        else:
-            self.wake(reason="you tapped wake")
-
-    def _ui_wake_install(self) -> tuple[bool, str]:
-        """Download openwakeword + the model (runs in a UI worker thread)."""
-        # Triggered by the user pressing the button, so its progress is exactly
-        # what they are waiting to see.
-        return wake_install(logger=lambda m: print(f"[Wake] {m}"),
-                            notify=lambda m: self.ui.write_log(f"SYS: {m}"))
+        """A click on the orb, or the button in the Controls menu."""
+        if self._wake_enabled:
+            self.sleep() if self._awake else self.wake()
 
     def plugin_say(self, instruction: str) -> None:
         """
@@ -915,12 +879,7 @@ class ChaseLive:
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
             return
-        # Respect wake-word sleep: a typed command must not be answered while
-        # asleep either (the sleep gate is not just for the mic). Wake first with
-        # "Hey Jarvis" or the WAKE NOW button.
-        if self._wake_enabled and not self._awake:
-            self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
-            return
+        self.wake()                     # typing to it is as clear as calling it
         if self._stops_autopilot(set(re.findall(r"[a-z']+", text.lower()))):
             return
         store.log_turn("User", text)
@@ -959,8 +918,8 @@ class ChaseLive:
             self._out_level = 0.0
         if value:
             self.ui.set_state("SPEAKING")
-        elif not self.ui.muted:
-            self.ui.set_state("LISTENING")
+        else:
+            self._show_idle()
 
     def set_push_to_talk(self, enabled: bool) -> str:
         """Turn hold-to-talk on or off. Returns the scope actually achieved."""
@@ -1003,18 +962,22 @@ class ChaseLive:
                 if self._dictation_key.start() != "global":
                     self.ui.write_log("SYS: Dictation is only available on Windows.")
 
-    def _for_me(self, heard: str) -> bool:
-        """Should this sentence be answered? Decided here, on the words alone."""
+    def _for_me(self, heard: str) -> str:
+        """What in this sentence should be answered, if anything. Decided here,
+        on the words alone."""
+        called, heard = split_call(heard, self._names, self._just_called)
+        self._just_called = False
         words = set(re.findall(r"[a-z']+", heard.lower()))
         if self._stops_autopilot(words):
-            return False
+            return ""
         cut, self._voice_cut = self._voice_cut, False
         if cut and not set(_new_words(heard, self._cut_said)[1]) - _STOP_WORDS - self._names - _FILLER:
-            return False                # only "stop", or the tail of its own voice
+            return ""                   # only "stop", or the tail of its own voice
         if not self._flags["name_only"] or self._ptt_enabled or self._phone_active:
-            return True
+            return heard                # empty after a bare "Hey Chase"
         # Straight after a reply is a follow-up, and needs no name.
-        return bool(words & self._names) or time.monotonic() - self._last_spoke < 12
+        mine = called or words & self._names or time.monotonic() - self._last_spoke < 12
+        return heard if mine else ""
 
     def _stops_autopilot(self, words: set) -> bool:
         """Plain "stop" halts the mouse at once, without waiting for the model."""
@@ -1086,9 +1049,7 @@ class ChaseLive:
         if held:
             # Holding the key is also a way to wake it, so push-to-talk works
             # without having to say the wake word first.
-            if self._wake_enabled and not self._awake:
-                self._awake = True
-                self._last_user_speech = time.monotonic()
+            self.wake()
         try:
             self.ui.set_state("LISTENING" if held else "SLEEPING")
         except Exception:
@@ -1327,7 +1288,7 @@ class ChaseLive:
                 update_memory({category: {key: {"value": value}}})
                 print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
             if not self.ui.muted:
-                self.ui.set_state("LISTENING")
+                self.ui.set_state("THINKING")
             return types.FunctionResponse(
                 id=fc.id, name=name,
                 response={"result": "ok", "silent": True}
@@ -1468,7 +1429,7 @@ class ChaseLive:
             self.speak_error(name, e)
 
         if not self.ui.muted:
-            self.ui.set_state("LISTENING")
+            self.ui.set_state("THINKING")
 
         print(f"[CHASE] 📤 {name} → {str(result)[:80]}")
 
@@ -1511,18 +1472,15 @@ class ChaseLive:
                 if len(self._dictated) * CHUNK_SIZE < 120 * SEND_SAMPLE_RATE:
                     self._dictated.append(indata.tobytes())
                 return              # these words are for another window
-            # ── Wake-word gate ───────────────────────────────────────────────
-            # While asleep, the mic audio NEVER goes to Gemini (nothing is
-            # streamed, so CHASE can't respond to speech not addressed to it and
-            # nothing leaves the machine). Frames are instead handed to the local
-            # detector, which runs its model in ITS OWN thread — the cost here is
-            # only a queue push, so the audio path is never slowed. When wake word
-            # is off (default) or we're awake, this is a single boolean check.
-            if self._wake_enabled and not self._awake:
-                det = self._wake_detector
-                if det is not None:
-                    det.feed(indata)
-                return
+            # Asleep: the sound goes to the wake listener on this computer and
+            # nowhere else. It works in a thread of its own; this only queues.
+            if not self._awake:
+                with self._wake_lock:
+                    if not self._awake:
+                        # Not while it reads out a reminder: that is its own voice.
+                        if not (self.ui.muted or self._phone_active or self._is_speaking):
+                            self._wake_listener.feed(indata.tobytes())
+                        return
             with self._speaking_lock:
                 chase_speaking = self._is_speaking
 
@@ -1729,15 +1687,21 @@ class ChaseLive:
                                 # nothing measurable to the response path.
                                 self._visemes.feed_text(txt)
                                 self._said = (self._said + " " + txt)[-1500:]
+                                self.ui.show_words("ai", self._said)
 
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                self.ui.show_words("you", " ".join(in_buf))
+                                if not self.ui.muted:
+                                    self.ui.set_state("THINKING")
 
                         if sc.turn_complete:
                             self._turn_open = False
+                            if not self._is_speaking:
+                                self._show_idle()
                             if self._turn_done_event:
                                 self._turn_done_event.set()
 
@@ -2270,7 +2234,7 @@ class ChaseLive:
                     # A remote command is deliberate control and the phone user
                     # has no desktop WAKE button — so it wakes CHASE if asleep.
                     if self._wake_enabled and not self._awake:
-                        self.wake(reason="remote command")
+                        self.wake()
                     await self.session.send_client_content(
                         turns={"role": "user", "parts": [{"text": text}]},
                         turn_complete=True,
@@ -2327,7 +2291,7 @@ class ChaseLive:
         while True:
             try:
                 print("[CHASE] Connecting...")
-                self.ui.set_state("THINKING")
+                self.ui.set_state("INITIALISING")
                 # Pick the rung to open the conversation on. A model resting
                 # off a quota limit is skipped; the name is published back to
                 # LIVE_MODEL so plugins follow whatever is actually in use.
@@ -2378,17 +2342,12 @@ class ChaseLive:
                         # is the whole point, and it is invisible otherwise.
                         self.ui.write_log("SYS: Reconnected — conversation restored.")
 
-                    # Wake word: if enabled, come up ASLEEP (mic gated, silent)
-                    # until the user says "Hey Jarvis" or taps wake in the UI.
-                    if self._wake_enabled:
-                        self._ensure_wake_detector()
-                        self._awake = False
-                        self.ui.set_state("SLEEPING")
-                        self.ui.write_log("SYS: CHASE online — sleeping. Say 'Hey Jarvis' to wake me.")
-                    else:
-                        self._awake = True
-                        self.ui.set_state("LISTENING")
-                        self.ui.write_log("SYS: CHASE online.")
+                    self._awake = not self._wake_enabled
+                    self._show_idle()
+                    self.ui.write_log(f"SYS: {self._asst_name} online.")
+                    if self._wake_enabled and not self._greeted:
+                        self._greeted = True
+                        self.ui.show_words("ai", f'Say "Hey {self.ui.call_name()}" when you need me.')
 
                     if self._dashboard:
                         await self._dashboard.broadcast({"type": "status", "state": "active"})

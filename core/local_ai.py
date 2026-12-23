@@ -263,6 +263,14 @@ class SpeechDetector:
         self._loud = self._quiet = 0
         self._last = 0.0
 
+    @property
+    def talking(self) -> bool:
+        return bool(self._voice)
+
+    def so_far(self, seconds: float):
+        """The sentence being spoken, once there is at least that much of it."""
+        return np.concatenate(self._voice) if len(self._voice) * _FRAME >= seconds * MIC_RATE else None
+
     def _finish(self):
         voice, loud = self._voice, self._loud
         self.reset()
@@ -422,8 +430,9 @@ class LocalSession:
         self._voice   = config["voice"]
         self._silence = config.get("silence_ms", 650)
         self._name    = config.get("name", "")
-        self._for_me  = config.get("for_me", lambda heard: True)
+        self._for_me  = config.get("for_me", lambda heard: heard)
         self._cancel  = threading.Event()
+        self._working = False
         self._tasks: list = []
 
     async def __aenter__(self):
@@ -482,6 +491,11 @@ class LocalSession:
         """Stop thinking and speaking now. Safe from any thread."""
         self._cancel.set()
 
+    @property
+    def busy(self) -> bool:
+        """Someone is talking, or something said has not been dealt with yet."""
+        return self._working or self._detector.talking or not self._in.empty()
+
     # ── listening ────────────────────────────────────────────────────────────
 
     def _heard(self, utterance) -> None:
@@ -497,11 +511,14 @@ class LocalSession:
 
     async def _converse(self):
         while True:
+            self._working = False
             item = await self._in.get()
+            self._working = True
             self._cancel.clear()
             if isinstance(item, np.ndarray):
                 text, images = await asyncio.to_thread(transcribe, item), []
-                if not re.search(r"\w", text) or not self._for_me(text):
+                text = self._for_me(text) if re.search(r"\w", text) else ""
+                if not text:
                     continue
                 self._out.put_nowait(_content(heard=text))
             else:

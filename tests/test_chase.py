@@ -436,10 +436,10 @@ class Talking(unittest.TestCase):
     def test_only_answers_to_its_name(self):
         import main
         me = types.SimpleNamespace(_flags={"name_only": True}, _names={"chase"}, _ptt_enabled=False,
-                                   _phone_active=False, _voice_cut=False, _last_spoke=-99.0,
+                                   _phone_active=False, _voice_cut=False, _last_spoke=-99.0, _just_called=False,
                                    _stops_autopilot=lambda words: False,
                                    _cut_said="A nine-second tea timer has been set.")
-        hears = lambda text: main.ChaseLive._for_me(me, text)
+        hears = lambda text: bool(main.ChaseLive._for_me(me, text))
         self.assertFalse(hears("What time is it?"))
         self.assertTrue(hears("What time is it, Chase?"))
         me._last_spoke = time.monotonic()
@@ -594,6 +594,49 @@ class Autopilot(unittest.TestCase):
         self.assertFalse(screen.click.called)
 
 
+class Waking(unittest.TestCase):
+    def test_knows_when_it_is_called(self):
+        from core.wake_word import split_call
+        names = {"chase", "bartholomew the third"}
+        for heard, expect in (("Hey Chase, open Notepad.", (True, "open Notepad.")), ("Hey, Chase!", (True, "")),
+                              ("8-Chase Open it", (True, "Open it")), ("Hey Bartholomew, hi", (True, "hi")),
+                              ("Hey Chase. Hey Chase, stop", (True, "stop")), ("Hey Jason", (False, "Hey Jason")),
+                              ("They chase the dog", (False, "They chase the dog")), ("", (False, ""))):
+            self.assertEqual(split_call(heard, names), expect, heard)
+        self.assertEqual(split_call("Hey, Jason. What time is it?", names, called=True)[1], "What time is it?")
+        self.assertEqual(split_call("Hate Chase what is it?", names, called=True)[1], "what is it?")
+        self.assertEqual(split_call("What time is it?", names, called=True), (False, "What time is it?"))
+
+    def test_a_request_in_the_same_breath_arrives_whole_and_in_order(self):
+        import main
+        from core import wake_word
+        me, sent, done = main.ChaseLive.__new__(main.ChaseLive), [], threading.Event()
+        me.__dict__.update(_awake=False, _wake_lock=threading.Lock(), _show_idle=done.set, out_queue=mock.MagicMock(),
+                           _loop=mock.MagicMock(call_soon_threadsafe=lambda f, item: sent.append(item["data"])))
+        detector = mock.MagicMock(talking=True, feed=lambda b: None,
+                                  so_far=lambda s: np.zeros(9) if listener._kept[-1] >= b"20" else None)
+        listener = me._wake_listener = wake_word.WakeListener(lambda: ({"chase"}, "Chase"), lambda: me.wake(called=True))
+        with mock.patch.object(local_ai, "SpeechDetector", return_value=detector), \
+             mock.patch.object(wake_word, "QuickEar"), mock.patch.object(wake_word, "is_call", return_value=True):
+            for i in range(10, 25):
+                listener.feed(str(i).encode())
+            self.assertTrue(done.wait(5))
+        self.assertTrue(me._awake and me._just_called)
+        self.assertEqual(sent, sorted(sent))
+        self.assertEqual(sent[:11], [str(i).encode() for i in range(10, 21)])
+
+    def test_sleeps_only_when_the_conversation_is_over(self):
+        import main
+        me  = main.ChaseLive.__new__(main.ChaseLive)
+        old = time.monotonic() - 60
+        for change, sleeps in (({}, True), ({"_is_speaking": True}, False), ({"_turn_open": True}, False),
+                               ({"session": mock.MagicMock(busy=True)}, False), ({"session": None}, True),
+                               ({"_last_spoke": time.monotonic()}, False), ({"_last_user_speech": time.monotonic()}, False)):
+            me.__dict__.update({"_is_speaking": False, "_turn_open": False, "session": mock.MagicMock(busy=False),
+                                "_last_spoke": old, "_last_user_speech": old, **change})
+            self.assertEqual(me._done_talking(), sleeps, change)
+
+
 class Window(unittest.TestCase):
     def setUp(self):
         import os
@@ -627,6 +670,28 @@ class Window(unittest.TestCase):
         hud.set_words("you", "next")
         self.assertEqual(hud._words["ai"], "")
         hud._tmr.stop()
+
+    def test_orb_follows_the_conversation(self):
+        import orb
+        win = mock.MagicMock(asked=None, unseen=False, _assistant_name="CHASE", hud=self.ui.HudCanvas("", "CHASE"))
+        with mock.patch.object(config_manager, "load_api_keys", return_value={"orb_at": [-9000, 99999]}):
+            o = orb.Orb(win)                    # saved on a screen that is gone
+        self.assertTrue(self.app.primaryScreen().availableGeometry().contains(o._centre()))
+
+        def after(state, muted=False):
+            win.hud.state, win.hud.muted = state, muted
+            for _ in range(40):
+                o._tick()
+            self.assertFalse(o.grab().isNull())
+            return o._r, not o._bubble.isHidden()
+        self.assertEqual(after("SLEEPING"), (orb._ASLEEP, False))
+        self.assertEqual(after("LISTENING"), (orb._AWAKE, True))
+        win.asked = ("Send it?", "to Rahul")    # a question outranks being asleep
+        self.assertEqual(after("SLEEPING"), (orb._AWAKE, True))
+        self.assertFalse(o._bubble._yes.isHidden())
+        win.asked, o._until = None, 0
+        self.assertEqual(after("SLEEPING", muted=True), (orb._ASLEEP, False))
+        o._tmr.stop(), win.hud._tmr.stop(), o._bubble.close(), o.close()
 
 
 if __name__ == "__main__":

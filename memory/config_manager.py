@@ -126,8 +126,8 @@ def save_voice(voice_name: str) -> None:
 
 
 def get_wake_word_enabled() -> bool:
-    """Whether local wake-word gating is on (assistant sleeps until 'Hey Jarvis')."""
-    return load_api_keys().get("wake_word_enabled", False)
+    """Whether CHASE sleeps until it hears "Hey Chase"."""
+    return load_api_keys().get("wake_word_enabled", True)
 
 
 def save_wake_word_enabled(enabled: bool) -> None:
