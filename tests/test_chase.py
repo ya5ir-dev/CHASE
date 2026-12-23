@@ -436,7 +436,7 @@ class Talking(unittest.TestCase):
     def test_only_answers_to_its_name(self):
         import main
         me = types.SimpleNamespace(_flags={"name_only": True}, _names={"chase"}, _ptt_enabled=False,
-                                   _phone_active=False, _voice_cut=False, _last_spoke=-99.0, _just_called=False,
+                                   _phone_active=False, _wake_enabled=True, _voice_cut=False, _last_spoke=-99.0, _just_called=False,
                                    _turn_open=False, interrupt=mock.MagicMock(),
                                    _stops_autopilot=lambda words: False,
                                    _cut_said="A nine-second tea timer has been set.")
@@ -529,10 +529,11 @@ class Talking(unittest.TestCase):
             self.assertEqual(args, {"action": action})
             self.assertIn(action, computer_settings.ACTION_MAP)
         for text, mode in (("Switch to Ultron mode.", "ultron"), ("Hey Chase, Friday mode please", "friday"),
-                           ("go back to Jarvis", "jarvis"), ("activate jarvis mode", "jarvis")):
+                           ("go back to Jarvis", "jarvis"), ("activate jarvis mode", "jarvis"), ("Jarvis.", "jarvis"), ("ultron", "ultron")):
             self.assertEqual(local_ai.instant_command(text, "CHASE")["function"],
                              {"name": "mode", "arguments": {"mode": mode}})
-        for text in ("Jarvis", "Hey Jarvis", "friday", "remind me on Friday", "is Friday mode on",
+        self.assertFalse(local_ai.instant_command("Jarvis", "Jarvis"))
+        for text in ("Hey Jarvis", "friday", "remind me on Friday", "is Friday mode on",
                      "turn it up to fifty", "do not lock my computer", "what is the next song", ""):
             self.assertFalse(local_ai.instant_command(text))
 
@@ -696,6 +697,19 @@ class Waking(unittest.TestCase):
         self.assertTrue(me._awake and me._just_called)
         self.assertEqual(sent, sorted(sent))
         self.assertEqual(sent[:11], [str(i).encode() for i in range(10, 21)])
+
+    def test_a_goodbye_is_sleep_and_nothing_more(self):
+        from main import _FAREWELL
+        for heard in ("bye bye", "goodbye chase", "okay thanks bye", "good night", "that s all for now", "go to sleep"):
+            self.assertTrue(_FAREWELL.fullmatch(heard), heard)
+        from main import _asked_to_close
+        for said, closes in (("Quit Chase.", True), ("turn yourself off", True), ("I'm done for today.", False)):
+            history = [{"role": "user", "content": f"[Now: 20:10; use_app is busy with: close the tab]\n{said}"},
+                       {"role": "assistant", "content": ""}]
+            self.assertEqual(_asked_to_close(history), closes, said)
+        self.assertFalse(_asked_to_close([]))
+        for heard in ("say goodbye to my sister", "what does bye mean", "that s all i know about it", "thanks", ""):
+            self.assertFalse(_FAREWELL.fullmatch(heard), heard)
 
     def test_sleeps_only_when_the_conversation_is_over(self):
         import main

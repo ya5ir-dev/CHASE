@@ -63,7 +63,8 @@ CHASE starts as a small orb in the corner of the screen and sleeps until you say
 - **Click** it to wake it without speaking, to send it back to sleep, or to cut an answer short.
 - **Drag** it anywhere; it remembers the place.
 - **Double-click** it for the large window. Closing that window brings the orb back.
-- **Right-click** it to mute or quit.
+- **Right-click** it to change mode, mute or quit.
+- Say **"bye"** or "good night" to send it to sleep at once. Only "quit" or "close yourself" closes the program.
 
 While it sleeps, sound is checked for the name on this computer and then thrown away. To have CHASE listen all the time instead, switch off **Sleep until "Hey Chase"** under **Controls**; the spoken morning briefing only runs that way.
 

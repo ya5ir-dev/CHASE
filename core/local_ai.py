@@ -402,7 +402,8 @@ def instant_command(text: str, name: str = "") -> dict | None:
     said = re.sub(rf"^(?:(?:hey|ok|okay|please|chase|{re.escape(name.lower() or 'chase')}) )+| please$", "",
                   " ".join(re.findall(r"[a-z]+", text.lower())))
     mode = _MODE.fullmatch(said)
-    if mode and " " in said:                  # the name alone is somebody being called
+    # "Hey Jarvis" is somebody being called, and "Friday" alone may answer "which day?"
+    if mode and (" " in said or text.lower().strip(" .!?") in {"jarvis", "ultron"} - {name.lower()}):
         return {"function": {"name": "mode", "arguments": {"mode": mode[1]}}}
     words = re.findall(r"[a-z]+", text.lower())
     extra = {"hey", "ok", "okay", "please", "chase", "jarvis", name.lower()}

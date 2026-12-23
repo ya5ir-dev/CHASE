@@ -330,6 +330,20 @@ def _is_repeat_chunk(txt: str, buf: list) -> bool:
     joined = " ".join(buf)
     return txt in joined
 
+# Whole sentences that end a conversation. Speech recognition also makes "Bye-bye"
+# out of plain noise, so this must never do more than send CHASE back to sleep.
+_FAREWELL = re.compile(r"(?:(?:ok|okay|alright|thanks|thank you) )*(?:good ?bye|bye(?: bye)?|good ?night|see you(?: later| soon)?"
+                       r"|go(?: back)? to sleep|that s all|that is all|that will be all)(?: for now| now)?(?: \w+)?")
+_CLOSES = re.compile(r"\b(?:quit|close|exit|shut|kill|terminate|(?:turn|switch)(?: \w+)? off)\b", re.I)
+
+
+def _asked_to_close(history: list[dict]) -> bool:
+    """Did the user's own latest words ask for it? The small model also closes
+    the program when somebody says good night."""
+    said = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+    return bool(_CLOSES.search(said.rpartition("]\n")[2]))
+
+
 _STOP_WORDS = {"stop", "wait", "quiet", "enough", "pause", "hush", "shush", "silence"}
 _FILLER     = {"okay", "ok", "please", "now", "hey", "it", "that", "be", "just", "talking"}
 
@@ -453,9 +467,9 @@ TOOL_DECLARATIONS = [
     {
         "name": "shutdown_chase",
         "description": (
-            "Shuts down the assistant completely. "
-            "Call this when the user expresses intent to end the conversation, "
-            "close the assistant, say goodbye, or stop Chase. "
+            "Closes this program completely, so that it no longer hears its name. "
+            "Only when the user plainly asks to quit, close or shut down the assistant itself. "
+            "Not for a goodbye, a good night or the end of a conversation: just answer those. "
             "The user can say this in ANY language."
         ),
         "parameters": {
@@ -646,7 +660,7 @@ class ChaseLive:
         # Switches from the Controls menu, kept here because the microphone
         # callback needs them many times a second.
         self._flags                = {k: get_flag(k) for k in FLAGS}
-        self._names                = {"chase", "jarvis"}
+        self._names                = {"chase"}
         self._asst_name            = "CHASE"        # both are set again on connecting
         self._last_spoke           = 0.0     # when CHASE last finished talking
         self._said                 = ""      # words of the reply being spoken
@@ -692,7 +706,8 @@ class ChaseLive:
         self._turn_done_event: asyncio.Event | None = None
         self._dashboard     = None
         self._briefing_sent    = False          # morning briefing fires once per process
-        self._sys_monitor      = SystemMonitor()  # persistent cooldown state
+        # The local AI runs on the graphics card, so each answer would set this one off.
+        self._sys_monitor      = SystemMonitor({"gpu": 101.0} if self._local else None)  # persistent cooldown state
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
@@ -995,6 +1010,11 @@ class ChaseLive:
         words = set(re.findall(r"[a-z']+", heard.lower()))
         if self._stops_autopilot(words):
             return ""
+        if self._wake_enabled and not self._phone_active and _FAREWELL.fullmatch(
+                " ".join(re.findall(r"[a-z]+", heard.lower()))):
+            self.interrupt()
+            self.sleep()
+            return ""
         cut, self._voice_cut = self._voice_cut, False
         if cut and not set(_new_words(heard, self._cut_said)[1]) - _STOP_WORDS - self._names - _FILLER:
             return ""                   # only "stop", or the tail of its own voice
@@ -1134,7 +1154,7 @@ class ChaseLive:
         except Exception:
             self._asst_name = "CHASE"
             _user_name = ""
-        self._names = {"chase", "jarvis", self._asst_name.lower()}
+        self._names = {"chase", self._asst_name.lower()}
 
         memory     = load_memory()
         mem_str    = format_memory_for_prompt(memory)
@@ -1408,6 +1428,9 @@ class ChaseLive:
                     result = ("Monitoring: " + ", ".join(topics)) if topics else "No topics are being monitored."
                 else:
                     result = "Specify action (add/remove/list) and a topic."
+
+            elif name == "shutdown_chase" and self._local and not _asked_to_close(self._local.history):
+                result = "The program stays open. Just say one brief, natural goodbye."
 
             elif name == "shutdown_chase":
                 self.ui.write_log("SYS: Shutdown requested.")
