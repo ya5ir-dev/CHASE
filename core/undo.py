@@ -38,12 +38,17 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
 
 # How many reversible operations we keep. Ten is roughly "this conversation":
 # far enough back to catch a mistake you noticed a few commands later, short
 # enough that a closure holding a file's old contents cannot pile up in RAM.
 MAX_DEPTH = 10
+
+# Undo keeps a file's previous contents in memory. Above this size it does not:
+# a 200 MB log would sit in RAM all session to protect an edit nobody reverts.
+MAX_UNDO_BYTES = 1_000_000
 
 
 @dataclass
@@ -74,6 +79,35 @@ def push_undo(label: str, undo_fn: Callable[[], str]) -> None:
                 _stack.pop(0)
     except Exception as e:                                  # pragma: no cover
         print(f"[Undo] push failed: {e}")
+
+
+def write_text_undoable(target: Path, content: str, append: bool = False) -> bool:
+    """Write text to `target` and register the undo.
+
+    Returns False when the old contents were too large to keep, so the caller
+    can say the write cannot be undone. Keeps bytes, not text, so the restored
+    file is identical whatever its encoding."""
+    existed  = target.exists()
+    undoable = not existed or target.stat().st_size <= MAX_UNDO_BYTES
+    previous = target.read_bytes() if existed and undoable else None
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "a" if append else "w", encoding="utf-8") as f:
+        f.write(content)
+
+    def _undo() -> str:
+        if previous is None:
+            if not target.exists():
+                return f"'{target.name}' is already gone."
+            target.unlink()
+            return f"Removed '{target.name}' — it did not exist before."
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(previous)
+        return f"Restored the previous contents of '{target.name}'."
+
+    if undoable:
+        push_undo(f"wrote to {target.name}", _undo)
+    return undoable
 
 
 def can_undo() -> bool:

@@ -101,134 +101,36 @@ def _ensure_network_access(port: int) -> None:
 
     Runs in a background thread — never blocks uvicorn startup.
 
-    Windows : writes a .bat file, runs it elevated via Windows ShellExecuteW
-              (native UAC dialog, guaranteed to appear). One-time setup.
+    Windows : one firewall rule for the two dashboard ports, local network only,
+              added through the native UAC dialog. One-time setup.
     macOS   : osascript admin dialog if the Application Firewall is on.
     Linux   : pkexec GUI → sudo -n → prints manual command as fallback.
     """
-    import sys, subprocess, os, tempfile, threading
+    import sys, subprocess, os
 
     # ── Windows ──────────────────────────────────────────────────────────────
     if sys.platform == "win32":
-        import ctypes, time
+        import ctypes
 
-        port_rule = f"CHASE Dashboard Port {port}"
-        prog_rule  = "CHASE Dashboard Python"
-        py_exe     = sys.executable
-
-        def _netsh_rule_exists(name: str) -> bool:
-            try:
-                r = subprocess.run(
-                    ["netsh", "advfirewall", "firewall", "show", "rule", f"name={name}"],
-                    capture_output=True, text=True, timeout=5,
-                )
-                return r.returncode == 0 and "No rules match" not in r.stdout
-            except Exception:
-                return False
-
-        def _network_is_public() -> bool:
-            try:
-                r = subprocess.run(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                     "(Get-NetConnectionProfile | "
-                     "Where-Object {$_.NetworkCategory -eq 'Public'} | "
-                     "Measure-Object).Count"],
-                    capture_output=True, text=True, timeout=6,
-                )
-                return r.stdout.strip() not in ("", "0")
-            except Exception:
-                return False
-
-        need_port    = not _netsh_rule_exists(port_rule)
-        need_prog    = not _netsh_rule_exists(prog_rule)
-        need_private = _network_is_public()
-
-        if not need_port and not need_prog and not need_private:
-            return  # already fully configured
-
-        # Build a .bat file — netsh + powershell, runs fast when elevated
-        bat_lines = ["@echo off"]
-        if need_private:
-            bat_lines.append(
-                'powershell -NoProfile -NonInteractive -Command "'
-                'Get-NetConnectionProfile | '
-                "Where-Object {$_.NetworkCategory -eq 'Public'} | "
-                'Set-NetConnectionProfile -NetworkCategory Private"'
-            )
-        if need_port:
-            bat_lines.append(
-                f'netsh advfirewall firewall add rule '
-                f'name="{port_rule}" protocol=TCP dir=in '
-                f'localport={port} action=allow'
-            )
-        if need_prog:
-            bat_lines.append(
-                f'netsh advfirewall firewall add rule '
-                f'name="{prog_rule}" dir=in action=allow '
-                f'program="{py_exe}" enable=yes'
-            )
-
-        bat_body = "\r\n".join(bat_lines) + "\r\n"
-        fd, bat_path = tempfile.mkstemp(suffix=".bat", prefix="chase_fw_")
+        if port != PORT:
+            return          # the rule added for PORT already covers PORT + 1
+        rule  = "CHASE Dashboard"
+        netsh = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "netsh.exe")
         try:
-            os.write(fd, bat_body.encode("mbcs"))   # Windows cmd.exe expects ANSI
-            os.close(fd)
-        except Exception:
-            try:
-                os.close(fd)
-            except Exception:
-                pass
-            return
-
-        # ── Try running directly (succeeds when already admin) ────────────────
-        try:
-            r = subprocess.run(
-                [bat_path], capture_output=True, timeout=8, shell=True
-            )
+            r = subprocess.run([netsh, "advfirewall", "firewall", "show", "rule", f"name={rule}"],
+                               capture_output=True, timeout=5)
             if r.returncode == 0:
-                print(f"[Dashboard] Firewall configured for port {port}.")
-                try:
-                    os.unlink(bat_path)
-                except Exception:
-                    pass
-                return
-        except Exception:
-            pass
-
-        # ── ShellExecuteW: native UAC elevation (most reliable on Windows) ────
-        # ShellExecuteW with verb "runas" always shows the UAC dialog regardless
-        # of UAC level settings. Non-blocking — uvicorn is already running.
-        print("[Dashboard] One-time network setup required.")
-        print("[Dashboard] >>> A Windows security dialog will appear — click 'Yes' <<<")
-        try:
+                return      # already set up
+            print("[Dashboard] One-time setup: Windows will ask to let your phone connect.")
             ret = ctypes.windll.shell32.ShellExecuteW(
-                None,       # hwnd  (no parent window)
-                "runas",    # verb  (request elevation)
-                bat_path,   # file  (our .bat)
-                None,       # params
-                None,       # working dir
-                0,          # SW_HIDE (run without a visible cmd window)
-            )
-            if int(ret) > 32:
-                # ShellExecuteW returns immediately; bat finishes in ~1 second.
-                # Sleep briefly so the rules are in place before the first retry.
-                time.sleep(2)
-                print(f"[Dashboard] Network setup complete — port {port} is open.")
-                print("[Dashboard] Refresh your phone browser to connect.")
-            else:
-                print("[Dashboard] Setup was not allowed.")
-                print("[Dashboard] Phone connections may fail until CHASE is run as Administrator.")
+                None, "runas", netsh,
+                f'advfirewall firewall add rule name="{rule}" protocol=TCP dir=in '
+                f'localport={PORT},{PORT + 1} remoteip=localsubnet action=allow',
+                None, 0)
+            if int(ret) <= 32:
+                print("[Dashboard] Setup was not allowed, so phones may not be able to connect.")
         except Exception as e:
             print(f"[Dashboard] Firewall setup error: {e}")
-        finally:
-            # Cleanup after the bat has had time to run
-            def _cleanup(path: str) -> None:
-                time.sleep(5)
-                try:
-                    os.unlink(path)
-                except Exception:
-                    pass
-            threading.Thread(target=_cleanup, args=(bat_path,), daemon=True).start()
         return
 
     # ── macOS ─────────────────────────────────────────────────────────────────
@@ -468,6 +370,7 @@ class DashboardServer:
         self._pending_keys: dict[str, float] = {}
         self._device_sessions: dict[str, dict] = {}  # device_token → {session_key}
         self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=200)
+        self._serving                     = False
         self._uploads_dir                 = UPLOADS_DIR
         self._login_html                  = _read("login.html")
         self._app_html                    = _read("app.html")
@@ -518,6 +421,21 @@ class DashboardServer:
 
     def set_connect_callback(self, fn) -> None:
         self._connect_callback = fn
+
+    async def revoke_all(self) -> int:
+        """Forget every paired phone and disconnect the ones online now."""
+        count = len(self._device_sessions)
+        self._device_sessions.clear()
+        self._pending_keys.clear()
+        self._tokens.clear()
+        self._token_keys.clear()
+        for ws in list(self._clients):
+            try:
+                await ws.close(code=4001)
+            except Exception:
+                pass          # already gone
+        self._clients.clear()
+        return count
 
     # ── broadcast ────────────────────────────────────────────────────────
 
@@ -660,9 +578,7 @@ class DashboardServer:
             """Invalidate all persistent device tokens (admin action)."""
             if not _auth(req):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
-            count = len(self._device_sessions)
-            self._device_sessions.clear()
-            return JSONResponse({"ok": True, "revoked": count})
+            return JSONResponse({"ok": True, "revoked": await self.revoke_all()})
 
         @app.post("/api/command")
         async def command(req: Request):
@@ -706,6 +622,9 @@ class DashboardServer:
             try:
                 while True:
                     data = await websocket.receive_bytes()
+                    if tok not in self._tokens:      # revoked while streaming
+                        await websocket.close(code=4001)
+                        break
                     try:
                         self._phone_audio_queue.put_nowait(
                             {"data": data, "mime_type": "audio/pcm"}
@@ -823,6 +742,9 @@ class DashboardServer:
             try:
                 while True:
                     data = await websocket.receive_json()
+                    if tok not in self._tokens:
+                        await websocket.close(code=4001)
+                        break
                     if data.get("type") == "command":
                         enc = data.get("enc", "")
                         t   = self._decrypt(tok, enc) if enc else (data.get("text") or "").strip()
@@ -839,6 +761,22 @@ class DashboardServer:
 
     # ── serve ─────────────────────────────────────────────────────────────
 
+    def start(self, loop) -> None:
+        """Open the server to the network. Called when the user presses Remote
+        Control, never at launch. Safe to call again."""
+        if self._serving or not _DEPS_OK:
+            return
+        self._serving = True
+        _ensure_certs()       # before get_url(), which reports https only if they exist
+        asyncio.run_coroutine_threadsafe(self.serve(), loop)
+
+    @staticmethod
+    async def _run(cfg) -> None:
+        try:
+            await uvicorn.Server(cfg).serve()
+        except SystemExit:    # uvicorn exits the process when the port is taken
+            print(f"[Dashboard] Port {cfg.port} is already in use — is another copy running?")
+
     async def _serve_alias(self) -> None:
         """Second HTTPS server on PORT+1 sharing the same app and in-memory state.
         Chrome HTTPS-upgrades any bare IP:PORT the user types, so this port also needs TLS.
@@ -851,7 +789,7 @@ class DashboardServer:
             ssl_keyfile=str(ssl_key), ssl_certfile=str(ssl_cert),
         )
         print(f"[Dashboard] Manual entry:  {self._ip}:{PORT + 1}  (type in browser, accept cert once)")
-        await uvicorn.Server(cfg).serve()
+        await self._run(cfg)
 
     async def serve(self) -> None:
         if not _DEPS_OK:
@@ -862,9 +800,6 @@ class DashboardServer:
         # Firewall setup runs in a thread — uvicorn starts immediately,
         # no waiting for UAC dialogs or subprocess timeouts.
         asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, PORT)
-
-        # Generate the TLS pair on first run so no private key ships in the repo.
-        _ensure_certs()
 
         use_ssl  = self._ssl_enabled()
         ssl_key  = BASE_DIR / "config" / "certs" / "chase.key"
@@ -881,4 +816,5 @@ class DashboardServer:
         proto = "https" if use_ssl else "http"
         print(f"[Dashboard] {proto}://{self._ip}:{PORT}")
         print("[Dashboard] Press 'Remote Control' in CHASE UI to get the QR code.")
-        await uvicorn.Server(cfg).serve()
+        await self._run(cfg)
+        self._serving = False   # stopped or failed: the next press tries again

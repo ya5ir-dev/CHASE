@@ -53,10 +53,11 @@ def _load_config() -> dict:
 
 
 def _save_config_key(key: str, value) -> None:
+    from memory.config_manager import write_json_atomic
     try:
         cfg = _load_config()
         cfg[key] = value
-        _CONFIG_PATH.write_text(json.dumps(cfg, indent=4), encoding="utf-8")
+        write_json_atomic(_CONFIG_PATH, cfg)
     except Exception as e:
         print(f"[Vision] ⚠️  Could not save config key '{key}': {e}")
 

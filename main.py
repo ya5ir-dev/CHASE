@@ -831,6 +831,9 @@ class ChaseLive:
                 "Run: pip install fastapi \"uvicorn[standard]\" cryptography"
             )
             return None
+        if self._loop is None:
+            return None
+        self._dashboard.start(self._loop)
         key    = self._dashboard.new_key()
         url    = self._dashboard.get_url()
         manual = self._dashboard.get_manual_url()
@@ -2084,7 +2087,8 @@ class ChaseLive:
             from dashboard.server import DashboardServer
             self._dashboard = DashboardServer()
             self._dashboard.set_connect_callback(self._on_phone_connected)
-            asyncio.create_task(self._dashboard.serve())
+            # Not started here: it opens to the network only when the user presses
+            # Remote Control (see _make_remote_key).
             # Runs for the whole lifetime, not just inside an active session
             asyncio.create_task(self._process_dashboard_commands())
         except Exception as e:

@@ -1,3 +1,5 @@
+import os
+import re
 import time
 import subprocess
 import platform
@@ -79,26 +81,18 @@ def _normalize(raw: str) -> str:
 
 def _launch_windows(app_name: str) -> bool:
 
-    if shutil.which(app_name) or shutil.which(app_name.split(".")[0]):
+    # A program on PATH, or a link such as "ms-settings:". Opened without a shell,
+    # so a name like "shutdown.exe /s" is never run as a command line.
+    target = shutil.which(app_name)
+    if not target and re.fullmatch(r"[A-Za-z][\w+.-]+:\S*", app_name):
+        target = app_name
+    if target:
         try:
-            subprocess.Popen(
-                app_name,
-                shell=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            os.startfile(target)
             time.sleep(1.5)
             return True
-        except Exception as e:
-            print(f"[open_app] subprocess failed: {e}")
-
-    if ":" in app_name:
-        try:
-            subprocess.Popen(f"start {app_name}", shell=True)
-            time.sleep(1.0)
-            return True
-        except Exception:
-            pass
+        except OSError as e:
+            print(f"[open_app] Could not start {target}: {e}")
 
     try:
         import pyautogui

@@ -19,6 +19,7 @@ MAX_BUILD_ATTEMPTS = 3
 # fallback ladder. Writing a model name here is what left this file hanging
 # forever whenever that one alias was unwell.
 from core import gemini
+from core.undo import write_text_undoable
 
 
 def _get_api_key() -> str:
@@ -75,13 +76,16 @@ def _read_file(file_path: str) -> tuple[str, str]:
         return "", f"Could not read file: {e}"
 
 
-def _save_file(path: Path, content: str) -> str:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        return f"Saved to: {path}"
-    except Exception as e:
-        return f"Could not save: {e}"
+def _save_file(path: Path, content: str, original: str = "") -> str:
+    """Save code so that "undo" can take it back. Raises rather than replacing a
+    file with a reply that is empty or was clearly cut short."""
+    if not content.strip():
+        raise ValueError(f"the model returned no code, so {path.name} was not changed")
+    if len(original) > 2000 and len(content) < len(original) / 2:
+        raise ValueError(f"the new version is less than half the length of the original and "
+                         f"was probably cut off, so {path.name} was not changed")
+    write_text_undoable(path, content)
+    return f"Saved to: {path}"
 
 
 def _preview(code: str, lines: int = 10) -> str:
@@ -338,10 +342,10 @@ Updated code:"""
     try:
         response = model.generate_content(prompt)
         edited   = _clean_code(response.text)
+        status   = _save_file(Path(file_path), edited, content)
     except Exception as e:
         return f"Could not edit code: {e}"
 
-    status = _save_file(Path(file_path), edited)
     print(f"[Code] ✅ Edited: {file_path}")
     return f"File edited. {status}\n\nPreview:\n{_preview(edited)}"
 
@@ -410,23 +414,18 @@ Optimize the following code for:
 Return ONLY the optimized code — no explanation, no markdown, no backticks.
 
 Original code:
-{code[:6000]}
+{code}
 
 Optimized code:"""
 
+    save_path = Path(file_path) if file_path else _resolve_save_path(output_path, lang)
     try:
         response  = model.generate_content(prompt)
         optimized = _clean_code(response.text)
+        status    = _save_file(save_path, optimized, code if file_path else "")
     except Exception as e:
         return f"Could not optimize code: {e}"
 
-    # Kaydet
-    if file_path:
-        save_path = Path(file_path)
-    else:
-        save_path = _resolve_save_path(output_path, lang)
-
-    status = _save_file(save_path, optimized)
     print(f"[Code] ✅ Optimized: {save_path}")
 
     original_lines  = len(code.splitlines())
@@ -501,16 +500,6 @@ Be specific and actionable. If you see an error message, quote it exactly."""
         except Exception:
             pass
 
-        if file_path and file_content:
-
-            code_match = re.search(r"```[a-zA-Z]*\n(.*?)```", analysis, re.DOTALL)
-            if code_match:
-                fixed_code = code_match.group(1).strip()
-                save_path  = Path(file_path)
-                _save_file(save_path, fixed_code)
-                analysis += f"\n\n✅ Fixed code has been saved to: {file_path}"
-                print(f"[Code] ✅ Fixed code saved: {file_path}")
-
         return analysis
 
     except Exception as e:
@@ -549,7 +538,9 @@ def code_helper(
     output_path = p.get("output_path", "").strip()
     file_path   = p.get("file_path", "").strip()
     code        = p.get("code", "").strip()
-    args        = p.get("args", [])
+    args        = p.get("args") or []
+    if isinstance(args, str):   # the tool declares it as one string
+        args = [a.replace('"', "") for a in re.findall(r'(?:[^\s"]|"[^"]*")+', args)]
     timeout     = int(p.get("timeout", 30))
 
     if action == "auto":

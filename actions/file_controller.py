@@ -10,15 +10,9 @@ try:
 except ImportError:
     _SEND2TRASH = False
 
-from core.undo import push_undo
+from core.undo import push_undo, write_text_undoable
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
-
-# Undo keeps a file's previous contents in memory so `write` can be reversed.
-# Above this size it does not — a 200 MB log would sit in RAM for the rest of
-# the session to protect an edit nobody is going to take back.
-_UNDO_CONTENT_LIMIT = 1_000_000
-
 
 def _undo_move(src: Path, dst: Path):
     """Reverse of a move: put it back where it came from."""
@@ -47,21 +41,6 @@ def _undo_create(target: Path):
         else:
             target.unlink()
         return f"Removed '{target.name}'."
-    return _fn
-
-
-def _undo_write(target: Path, previous: str | None):
-    """Reverse of a write: restore the old contents, or remove a file that did
-    not exist before the write created it."""
-    def _fn():
-        if previous is None:
-            if target.exists():
-                target.unlink()
-                return f"Removed '{target.name}' — it did not exist before."
-            return f"'{target.name}' is already gone."
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(previous, encoding="utf-8")
-        return f"Restored the previous contents of '{target.name}'."
     return _fn
 
 
@@ -232,17 +211,7 @@ def create_file(path: str, name: str = "", content: str = "") -> str:
         target = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        existed = target.exists()
-        previous = None
-        if existed:
-            try:
-                previous = target.read_text(encoding="utf-8", errors="ignore")
-            except Exception:
-                previous = None
-        target.write_text(content, encoding="utf-8")
-        push_undo(f"created {target.name}",
-                  _undo_write(target, previous) if existed else _undo_create(target))
+        write_text_undoable(target, content)
         return f"File created: {target.name}"
     except Exception as e:
         return f"Could not create file: {e}"
@@ -314,6 +283,10 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
         if dst.is_dir():
             dst = dst / src.name
 
+        if dst.exists():
+            return (f"'{dst.name}' already exists in {dst.parent.name}/ — nothing was moved. "
+                    f"Rename one of them first.")
+
         dst.parent.mkdir(parents=True, exist_ok=True)
         origin = src.resolve()
         shutil.move(str(src), str(dst))
@@ -342,6 +315,10 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
 
         if dst.is_dir():
             dst = dst / src.name
+
+        if dst.exists():
+            return (f"'{dst.name}' already exists in {dst.parent.name}/ — nothing was copied. "
+                    f"Rename one of them first.")
 
         dst.parent.mkdir(parents=True, exist_ok=True)
 
@@ -380,6 +357,8 @@ def rename_file(path: str, name: str = "", new_name: str = "") -> str:
             return "No new name provided."
 
         new_path = target.parent / new_name
+        if not _is_safe_path(new_path):
+            return f"Access denied: {new_path}"
         if new_path.exists():
             return f"A file named '{new_name}' already exists here."
 
@@ -420,28 +399,8 @@ def write_file(path: str, name: str = "", content: str = "",
         target = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
-        target.parent.mkdir(parents=True, exist_ok=True)
-
-        # Snapshot before writing. None means "did not exist", which is a
-        # different undo (delete it) from "existed and had this in it".
-        previous: str | None = None
-        undoable = True
-        if target.exists():
-            try:
-                if target.stat().st_size > _UNDO_CONTENT_LIMIT:
-                    undoable = False       # too large to hold in memory
-                else:
-                    previous = target.read_text(encoding="utf-8", errors="ignore")
-            except Exception:
-                undoable = False           # binary, locked, unreadable
-
-        mode = "a" if append else "w"
-        with open(target, mode, encoding="utf-8") as f:
-            f.write(content)
-
         action = "Appended to" if append else "Written to"
-        if undoable:
-            push_undo(f"wrote to {target.name}", _undo_write(target, previous))
+        if write_text_undoable(target, content, append):
             return f"{action}: {target.name}"
         return (f"{action}: {target.name}. "
                 f"(Too large to keep a copy of the old contents, so this one "

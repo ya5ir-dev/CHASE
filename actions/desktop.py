@@ -9,6 +9,8 @@ import platform
 from pathlib import Path
 from datetime import datetime
 
+from core import confirm
+
 try:
     import pyautogui
     _PYAUTOGUI = True
@@ -65,9 +67,7 @@ def _build_sandbox() -> dict:
 
     if _OS == "Windows":
         try:
-            import ctypes
             import winreg
-            sandbox["ctypes"] = ctypes
             sandbox["winreg"] = type("winreg", (), {
                 # Sadece okuma
                 "OpenKey":      winreg.OpenKey,
@@ -78,6 +78,29 @@ def _build_sandbox() -> dict:
             pass
 
     return sandbox
+
+
+def _request_generated_action(task: str, player=None) -> str:
+    """Write code for `task`, then run it only if the user presses CONFIRM.
+
+    The restricted builtins below are not a real sandbox (Path alone can delete
+    files), so a person has to approve the code before it runs."""
+    code = _ask_gemini_for_desktop_action(task)
+    if code.startswith("ERROR:"):
+        return code
+    if code.strip() in ("", "UNSAFE"):
+        return "This action cannot be performed safely."
+    if confirm.pending_title():
+        return ("There is already a confirmation waiting on screen. "
+                "Ask the user to answer that one first.")
+    print(f"[Desktop] Code awaiting confirmation:\n{code}")
+    shown = code if len(code) <= 600 else code[:600] + "\n… (full code is in the console)"
+    return confirm.request(
+        key="desktop_task",
+        title="Run AI-written code on this computer",
+        detail=f"Task: {task[:160]}\n\n{shown}",
+        run=lambda: _execute_generated_code(code, player=player),
+    )
 
 
 def _execute_generated_code(code: str, player=None) -> str:
@@ -109,7 +132,7 @@ def _ask_gemini_for_desktop_action(task: str) -> str:
 
     os_specific = ""
     if _OS == "Windows":
-        os_specific = "- ctypes (Windows API calls, read-only)\n- winreg (registry READ only)"
+        os_specific = "- winreg (registry READ only)"
     elif _OS == "Darwin":
         os_specific = "- subprocess is NOT available; use pyautogui or Path only"
     else:
@@ -468,13 +491,11 @@ def desktop_control(
             if player:
                 player.write_log("[Desktop] Generating action...")
 
-            code = _ask_gemini_for_desktop_action(actual_task)
-            return _execute_generated_code(code, player=player)
+            return _request_generated_action(actual_task, player)
 
         else:
             if action:
-                code = _ask_gemini_for_desktop_action(action)
-                return _execute_generated_code(code, player=player)
+                return _request_generated_action(action, player)
             return "No action or task specified."
 
     except Exception as e:

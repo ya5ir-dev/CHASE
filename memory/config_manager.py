@@ -1,5 +1,8 @@
 import json
+import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 def get_base_dir() -> Path:
@@ -13,6 +16,21 @@ CONFIG_FILE = CONFIG_DIR / "api_keys.json"
 
 def ensure_config_dir() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+def write_json_atomic(path: Path, data: dict) -> None:
+    """Replace `path` in one step, so a crash mid-write never leaves half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(data, indent=4, ensure_ascii=False), encoding="utf-8")
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:      # Windows: another thread is reading it right now
+            if attempt == 19:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.02)
 
 def config_exists() -> bool:
     return CONFIG_FILE.exists()
@@ -29,10 +47,7 @@ def save_api_keys(gemini_api_key: str) -> None:
 
     data["gemini_api_key"] = gemini_api_key.strip()
 
-    CONFIG_FILE.write_text(
-        json.dumps(data, indent=2),
-        encoding="utf-8"
-    )
+    write_json_atomic(CONFIG_FILE, data)
 
 def load_api_keys() -> dict:
     if not CONFIG_FILE.exists():
@@ -72,7 +87,7 @@ def save_assistant_config(assistant_name: str, user_name: str) -> None:
             data = {}
     data["assistant_name"] = assistant_name.strip() or "CHASE"
     data["user_name"] = user_name.strip()
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    write_json_atomic(CONFIG_FILE, data)
 
 
 # ── Assistant voice ──────────────────────────────────────────────────────────
@@ -101,7 +116,7 @@ def save_voice(voice_name: str) -> None:
             data = {}
     v = (voice_name or "").strip()
     data["voice_name"] = v if v in AVAILABLE_VOICES else DEFAULT_VOICE
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    write_json_atomic(CONFIG_FILE, data)
 
 
 def get_wake_word_enabled() -> bool:
@@ -118,7 +133,7 @@ def save_wake_word_enabled(enabled: bool) -> None:
         except Exception:
             data = {}
     data["wake_word_enabled"] = bool(enabled)
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    write_json_atomic(CONFIG_FILE, data)
 
 
 def get_push_to_talk_enabled() -> bool:
@@ -215,7 +230,7 @@ def save_turn_tuning(values: dict) -> None:
     cur = dict(cur) if isinstance(cur, dict) else {}
     cur.update(values or {})
     data["turn_tuning"] = cur
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    write_json_atomic(CONFIG_FILE, data)
 
 
 def get_proactive_audio_enabled() -> bool:
@@ -262,7 +277,7 @@ def _save_flag(key: str, value) -> None:
         except Exception:
             data = {}
     data[key] = bool(value) if isinstance(value, bool) else value
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    write_json_atomic(CONFIG_FILE, data)
 
 
 def get_brief_enabled() -> bool:
@@ -278,7 +293,7 @@ def save_brief_enabled(enabled: bool) -> None:
         except Exception:
             data = {}
     data["morning_brief_enabled"] = enabled
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    write_json_atomic(CONFIG_FILE, data)
 
 
 # ── Audio devices ────────────────────────────────────────────────────────────
@@ -302,7 +317,7 @@ def _patch_config(**fields) -> None:
         except Exception:
             data = {}
     data.update(fields)
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    write_json_atomic(CONFIG_FILE, data)
 
 
 def get_input_device() -> str:
@@ -365,7 +380,7 @@ def save_plugin_config(namespace: str, values: dict) -> None:
     cur.update(values)
     pc[namespace] = cur
     data["plugin_config"] = pc
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    write_json_atomic(CONFIG_FILE, data)
 
 
 def save_plugin_enabled(plugin_name: str, enabled: bool) -> None:
@@ -381,4 +396,4 @@ def save_plugin_enabled(plugin_name: str, enabled: bool) -> None:
         plugins_cfg = {}
     plugins_cfg[plugin_name] = enabled
     data["plugins_enabled"] = plugins_cfg
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    write_json_atomic(CONFIG_FILE, data)
