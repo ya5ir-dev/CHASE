@@ -127,7 +127,7 @@ def server() -> str:
         return own
 
 
-def _post(messages: list, *, tools=None, stream=False, timeout=120, **options):
+def _post(messages: list, *, tools=None, format=None, stream=False, timeout=120, **options):
     url  = server()
     body = {"model": MODEL, "messages": messages, "think": False, "stream": stream,
             "truncate": False,            # an error beats quietly losing the start
@@ -136,6 +136,8 @@ def _post(messages: list, *, tools=None, stream=False, timeout=120, **options):
             "options": {"num_ctx": NUM_CTX, "temperature": 0.3, **options}}
     if tools:
         body["tools"] = tools
+    if format:
+        body["format"] = format               # a JSON schema the answer must fit
     r = requests.post(f"{url}/api/chat", json=body, stream=stream, timeout=(5, timeout))
     if r.status_code != 200:
         try:

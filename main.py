@@ -63,6 +63,7 @@ from memory.memory_manager import (
 # Only tools that are tied to live-session state stay inline in this file
 # (screen_process, close_camera, save_memory, manage_monitor, shutdown_chase,
 # system_status).
+from actions import autopilot
 from actions.screen_processor  import _capture_camera, _capture_screen
 from actions.system_monitor    import SystemMonitor, get_system_status
 from actions.proactive         import ProactiveEngine
@@ -920,6 +921,8 @@ class ChaseLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
+        if self._stops_autopilot(set(re.findall(r"[a-z']+", text.lower()))):
+            return
         store.log_turn("User", text)
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
@@ -1003,6 +1006,8 @@ class ChaseLive:
     def _for_me(self, heard: str) -> bool:
         """Should this sentence be answered? Decided here, on the words alone."""
         words = set(re.findall(r"[a-z']+", heard.lower()))
+        if self._stops_autopilot(words):
+            return False
         cut, self._voice_cut = self._voice_cut, False
         if cut and not set(_new_words(heard, self._cut_said)[1]) - _STOP_WORDS - self._names - _FILLER:
             return False                # only "stop", or the tail of its own voice
@@ -1010,6 +1015,13 @@ class ChaseLive:
             return True
         # Straight after a reply is a follow-up, and needs no name.
         return bool(words & self._names) or time.monotonic() - self._last_spoke < 12
+
+    def _stops_autopilot(self, words: set) -> bool:
+        """Plain "stop" halts the mouse at once, without waiting for the model."""
+        if not words & {"stop", "cancel", "wait", "enough"} or not autopilot.stop():
+            return False
+        # "Stop the music" also stops the mouse, and is then answered as usual.
+        return not words & {"music", "song", "video", "timer", "alarm", "reminder"}
 
     def _on_dictate(self, held: bool) -> None:
         """Dictation key pressed or released, on the hotkey thread."""

@@ -429,6 +429,13 @@ def computer_control(
     if not action:
         return "No action specified for computer_control."
 
+    # The model says "click" with only a name, or folds the direction into the action.
+    named = params.get("description") or params.get("text")
+    if action in ("click", "left_click") and params.get("x") is None and named:
+        action, params = "screen_click", {**params, "description": named}
+    if action in ("scroll_down", "scroll_up"):
+        action, params = "scroll", {**params, "direction": action[7:]}
+
     if player:
         player.write_log(f"[Computer] {action}")
 
@@ -494,7 +501,19 @@ def computer_control(
             return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
 
         if action == "screen_click":
-            desc   = params.get("description", "")
+            from actions import autopilot
+            from core import confirm
+            desc = params.get("description", "")
+            try:                            # by name: exact, and ten times faster
+                if result := autopilot.click_named(desc):
+                    return result
+            except Exception as e:
+                print(f"[ComputerControl] Could not read the window: {e}")
+            if autopilot._RISKY.search(desc):
+                def click():
+                    spot = _screen_find(desc)
+                    return _click(x=spot[0], y=spot[1]) if spot else f"Element not found on screen: '{desc}'"
+                return confirm.request("click", f"Click {desc}", "Found by looking at the screen", click)
             coords = _screen_find(desc)
             if coords:
                 time.sleep(0.2)

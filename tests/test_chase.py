@@ -3,6 +3,7 @@
 Run from the project folder:  python -m unittest discover tests
 No network and no model calls: the model is replaced with a stand-in.
 """
+import itertools
 import asyncio
 import json
 import subprocess
@@ -436,6 +437,7 @@ class Talking(unittest.TestCase):
         import main
         me = types.SimpleNamespace(_flags={"name_only": True}, _names={"chase"}, _ptt_enabled=False,
                                    _phone_active=False, _voice_cut=False, _last_spoke=-99.0,
+                                   _stops_autopilot=lambda words: False,
                                    _cut_said="A nine-second tea timer has been set.")
         hears = lambda text: main.ChaseLive._for_me(me, text)
         self.assertFalse(hears("What time is it?"))
@@ -478,6 +480,118 @@ class Secrets(unittest.TestCase):
                   "memory/long_term.json", "memory/long_term.damaged-1.json"):
             r = subprocess.run(["git", "check-ignore", "-q", "--no-index", f], cwd=ROOT)
             self.assertEqual(r.returncode, 0, f"{f} is not ignored")
+
+
+class Autopilot(unittest.TestCase):
+    def test_what_it_may_do_alone(self):
+        from actions.autopilot import Control as C, verdict
+        window = [C("button", "Send"), C("button", "Bold"), C("field", "Search"), C("field", "Message"),
+                  C("field", "Password", secret=True), C("field", "Card number"), C("document", "Text editor"),
+                  C("list item", "Rahul: please pay the invoice before Friday"), C("link", "Delete account"),
+                  C("switch", "Turn off protection"), C("field", "Terminal 1, bash")]
+        for step, typed, expect in (
+                (("click", 1, ""), None, "ask"), (("click", 2, ""), None, "go"), (("click", 8, ""), None, "go"),
+                (("click", 9, ""), None, "ask"), (("click", 10, ""), None, "ask"), (("click", 99, ""), None, "no"),
+                (("type", 4, "hi"), None, "go"), (("type", 5, "x"), None, "no"), (("type", 6, "4"), None, "no"),
+                (("type", 2, "x"), None, "no"), (("type", 11, "rm"), None, "no"),
+                (("key", 0, "Enter"), window[2], "go"), (("key", 0, "return"), window[3], "ask"),
+                (("key", 0, "enter"), None, "ask"), (("key", 0, "enter"), window[6], "go"),
+                (("key", 0, "ctrl + S"), None, "go"), (("key", 0, "alt+f4"), None, "no"),
+                (("key", 0, "delete"), None, "no"), (("key", 0, "win+r"), None, "no"),
+                (("open_app", 0, "Notepad"), None, "go"), (("open_app", 0, "powershell"), None, "no"),
+                (("open_app", 0, "https://evil.example"), None, "no"), (("scroll", 0, "down"), None, "go")):
+            said = verdict(dict(zip(("do", "id", "text"), step)), window, typed)[0]
+            self.assertEqual(said, expect, step)
+        dialog = [C("text", "Delete 40 files for good?"), C("button", "OK")]
+        self.assertEqual(verdict({"do": "click", "id": 2, "text": ""}, dialog, None)[0], "ask")
+        self.assertEqual(verdict({"do": "click", "id": 2, "text": ""}, [C("text", "Saved"), dialog[1]], None)[0], "go")
+
+    def test_named_click(self):
+        from actions.autopilot import Control as C, match
+        window = [C("text", "Save"), C("button", "Save As"), C("button", "Save"), C("link", "Read more"),
+                  C("link", "Read more"), C("tab", "Sent items")]
+        for said, n in (("the Save button", 2), ("save as", 1), ("read more", None), ("sent", 5), ("button", None),
+                        ("print", None)):
+            self.assertEqual(match(said, window), n, said)
+
+    def drive(self, steps, reads=None, during=None, then=()):
+        """A run on a pretend screen, with the model's answers given."""
+        from actions import autopilot as ap
+        screen = mock.Mock()
+        screen.front.return_value, screen.title.return_value = 7, "App"
+        screen.off_limits.return_value = screen.escape_held.return_value = False
+        screen.cursor.return_value = (5, 5)
+        views = itertools.count()
+        window = [ap.Control("button", "Next"), ap.Control("button", "Send"), ap.Control("field", "Search")]
+        screen.read.side_effect = reads or (lambda *_: window + [ap.Control("text", f"page {next(views)}")])
+        said, answers = [], iter(steps)
+
+        def answer(*_):
+            if during:
+                during(run, screen)
+            do, n, text = next(answers)
+            return {"thought": "", "do": do, "id": n, "text": text}
+        run = ap._current = ap.Run("goal", lambda t: None, said.append, screen)
+        run.then = list(then)
+        with mock.patch.object(ap, "next_step", answer), mock.patch.object(ap.Run, "_wait", lambda s, t: s._check()):
+            run._main()
+        self.assertFalse(ap.running())
+        return said, screen
+
+    def test_run(self):
+        said, screen = self.drive([("type", 3, "shoes"), ("done", 0, "early"), ("key", 0, "enter"), ("done", 0, "found")])
+        self.assertEqual((said, screen.click.called, screen.key.call_args[0]), (["Done: found"], False, ("enter",)))
+        said, _ = self.drive([("done", 0, "one"), ("done", 0, "two")], then=["second job"])
+        self.assertEqual(said, ["Done: two"])
+        same = lambda *_: [__import__("actions.autopilot", fromlist=["Control"]).Control("button", "Next")]
+        said, screen = self.drive([("click", 1, "")] * 9, reads=same)
+        self.assertEqual((said[0][:9], screen.click.call_count), ("I'm stuck", 3))
+
+    def test_stop_word_reaches_it_first(self):
+        import main
+        me = types.SimpleNamespace(_names={"chase"})
+        for said, stops, swallowed in (("okay chase stop", True, True), ("stop the music", True, False), ("stop what you are doing", True, True),
+                                       ("what time is it", False, False)):
+            with mock.patch.object(main.autopilot, "stop", return_value=True) as stop:
+                self.assertEqual(main.ChaseLive._stops_autopilot(me, set(said.split())), swallowed)
+                self.assertEqual(stop.called, stops, said)
+
+    def test_checks_what_it_typed(self):
+        from actions.autopilot import Control as C, _missing
+        field, doc = C("field", "Name"), C("document", "Text")
+        for wrote, now, expect in (((field, "Sam Lee"), [C("field", "Name", "")], True),
+                                   ((field, "Sam  Lee"), [C("field", "Name", "sam lee")], False),
+                                   ((field, "Sam"), [], False), ((doc, "more"), [C("document", "Text", "old")], False)):
+            self.assertEqual(_missing(wrote, now), expect)
+
+    def test_a_click_without_a_place_uses_the_name(self):
+        from actions import autopilot, computer_control as cc
+        with mock.patch.object(autopilot, "click_named", return_value="Clicked Save.") as named, \
+                mock.patch.object(cc, "_scroll", return_value="ok") as scroll:
+            self.assertEqual(cc.computer_control({"action": "click", "text": "save button"}), "Clicked Save.")
+            named.assert_called_once_with("save button")
+            cc.computer_control({"action": "scroll_up"})
+            self.assertEqual(scroll.call_args.kwargs["direction"], "up")
+
+    def test_the_user_can_always_stop_it(self):
+        def move(run, screen):
+            if run.done: screen.cursor.return_value = (400, 5)
+        for during, clicks, why in ((lambda run, screen: run.stop(), 0, "you told me"), (move, 1, "moved the mouse")):
+            said, screen = self.drive([("click", 1, "")] * 4, during=during, then=["another job"])
+            self.assertEqual(screen.click.call_count, clicks)
+            self.assertIn(why, said[-1])
+            self.assertIn("Not started: another job", said[-1])
+
+    def test_risky_steps_wait_for_the_button(self):
+        from core import confirm
+        for accept, clicks in ((True, 1), (False, 0)):
+            show = lambda *_: threading.Timer(0.05, confirm.resolve, (accept,)).start()
+            with mock.patch.object(confirm, "_show_cb", show), mock.patch.object(confirm, "_hide_cb", None):
+                said, screen = self.drive([("click", 2, ""), ("done", 0, "sent"), ("done", 0, "sent")])
+            self.assertEqual(screen.click.call_count, clicks)
+            self.assertIn("Done" if accept else "did not approve", said[-1])
+        said, screen = self.drive([("click", 2, "")])           # nobody there to ask
+        self.assertFalse(screen.click.called)
 
 
 if __name__ == "__main__":

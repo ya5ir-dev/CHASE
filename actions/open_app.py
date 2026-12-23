@@ -231,6 +231,9 @@ _OS_LAUNCHERS = {
     "Linux":   _launch_linux,
 }
 
+_THEN = " If the user also asked for something inside it, that is not done yet: call use_app with it now."
+
+
 def open_app(
     parameters=None,
     response=None,
@@ -254,10 +257,10 @@ def open_app(
 
     try:
         if launcher(normalized):
-            return f"Opened {app_name}."
+            return f"Opened {app_name}.{_THEN}"
         if normalized.lower() != app_name.lower():
             if launcher(app_name):
-                return f"Opened {app_name}."
+                return f"Opened {app_name}.{_THEN}"
         return (
             f"Could not confirm that {app_name} launched. "
             f"It may still be loading, or it might not be installed."
@@ -270,7 +273,7 @@ def open_app(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "open_app",
-    "description": "Opens any application on the computer. Use this whenever the user asks to open, launch, or start any app, website, or program. Always call this tool — never just say you opened it.",
+    "description": "Opens any application on the computer. Use this when the user asks only to open, launch, or start an app, website, or program. If they also want something done in it, call use_app instead. Always call this tool — never just say you opened it.",
     "parameters": {
         "type": "OBJECT",
         "properties": {

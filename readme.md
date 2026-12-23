@@ -32,6 +32,7 @@ To use Google's Gemini instead, add `"ai_provider": "gemini"` and your `gemini_a
 
 - **Talk:** live voice conversation, or type instead. Push-to-talk is Ctrl+Space. Talk over a reply, or say "stop", to interrupt it.
 - **Control the computer:** apps, music, volume, brightness, windows, keyboard and mouse. Plain commands such as "next song" or "volume up" run at once, without the AI.
+- **Work inside apps:** give it a goal, such as "open Spotify and play my liked songs", and it reads the window, clicks and types step by step while you do the talking (Windows). Say another task and it does that next.
 - **Dictate:** hold Right Ctrl in any app, speak, let go, and your words are typed there (Windows; switch it on under CONTROLS).
 - **Work on selected text:** highlight something and say "explain this" or "make this more polite".
 - **Files:** find, read, write, move, rename and organise files in your user folder. Say "undo" to reverse a change.
@@ -50,6 +51,7 @@ The optional wake phrase is still **"Hey Jarvis"**, because that is the phrase t
 ## Safety
 
 - Restarting, shutting down, switching Wi-Fi, and running AI-written desktop code all wait for you to press a button on screen.
+- When CHASE works inside an app, moving the mouse, pressing Escape or saying "stop" ends it. It waits for you to press a button before clicking anything named like Send, Buy or Delete, never fills in password or card fields, and stays out of command windows. Buttons are recognised by their English names.
 - Moving or copying a file never overwrites another one.
 - Phone access is off until you press Remote Control.
 
